@@ -17,3 +17,6 @@ drivers/
 *.exe
 .vscode/
 .env
+config.ini
+KMTasker.spec
+build

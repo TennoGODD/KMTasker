@@ -21,7 +21,6 @@ class DMCManagerBot:
     def __init__(self, dmc_manager_path):
         self.dmc_manager_path = dmc_manager_path
         self.main_window = None
-        # Ищем любое окно, содержащее "Задания на производство"
         self.target_re = ".*Задания на производство.*"
 
     def start(self):
@@ -86,7 +85,7 @@ class DMCManagerBot:
     def create_task(self, product_name, line_name, quantity,
                     aggregation_button_title=None, subtype_steps=0, subtype_enter=False,
                     unit_search_text_override=None, is_set=False,
-                    km_type="Собственные КМ"):   # NEW: параметр выбора типа КМ
+                    km_type="Собственные КМ"):
         log(f"Создание задания: продукт={product_name}, линия={line_name}, кол-во={quantity}, "
             f"агрегация={aggregation_button_title}, subtype_steps={subtype_steps}, набор={is_set}, "
             f"тип_КМ={km_type}")
@@ -179,10 +178,8 @@ class DMCManagerBot:
         line_combo.type_keys("{ENTER}")
         log(f"Линия '{line_name}' выбрана клавиатурным поиском")
 
-        # NEW: Пауза после выбора линии, чтобы интерфейс обновил тип КМ
         time.sleep(0.5)
 
-        # NEW: Проверка и переключение типа КМ в соответствии с пожеланием пользователя
         km_checkbox = self.main_window.child_window(
             auto_id="QApplication.MainWindow.centralwidget.Form.frmTasks.scrollArea.qt_scrollarea_viewport.sca.Form.main_frame.edit_frame.edit_task_main_frame.btnUsePrintedDM",
             control_type="CheckBox"
@@ -194,7 +191,6 @@ class DMCManagerBot:
         if current_km != km_type:
             log(f"Переключаем чекбокс с '{current_km}' на '{km_type}'")
             km_checkbox.click()
-            # Ждём, пока заголовок действительно изменится
             for _ in range(20):
                 if km_checkbox.window_text() == km_type:
                     log("Чекбокс переключился успешно")
