@@ -96,6 +96,16 @@ class DMCManagerBot:
         log("Клик 'Добавить задание'")
         time.sleep(0.7)
 
+        # NEW: Выбор "Честный Знак" сразу после создания задания
+        cz_radio = self.main_window.child_window(
+            title="Честный Знак",
+            control_type="RadioButton"
+        )
+        cz_radio.wait("visible", timeout=10)
+        cz_radio.click()
+        log("Выбран 'Честный Знак'")
+        time.sleep(0.3)
+
         # Ввод продукта
         combo = self.main_window.child_window(
             auto_id="QApplication.MainWindow.centralwidget.Form.frmTasks.scrollArea.qt_scrollarea_viewport.sca.Form.main_frame.edit_frame.edit_task_main_frame.cbxProduct",
@@ -113,24 +123,25 @@ class DMCManagerBot:
         edit.type_keys("{ENTER}")
         log(f"Продукт выбран: {product_name}")
 
-        # Ожидание нужного чекбокса (старая логика)
-        try:
-            checkbox = self.main_window.child_window(
-                auto_id="QApplication.MainWindow.centralwidget.Form.frmTasks.scrollArea.qt_scrollarea_viewport.sca.Form.main_frame.edit_frame.edit_task_main_frame.btnUsePrintedDM",
-                control_type="CheckBox"
-            )
-            target_checkbox_text = "Типографские КМ" if not is_set else "Разборная упаковка, продукция с КМ."
-            log(f"Ожидаем чекбокс '{target_checkbox_text}'...")
-            for _ in range(35):
-                if checkbox.window_text() == target_checkbox_text:
-                    log("Чекбокс переключился")
-                    break
-                time.sleep(0.3)
-            else:
-                log("Чекбокс не переключился вовремя")
-            time.sleep(0.4)
-        except Exception as e:
-            log(f"Ошибка проверки чекбокса: {e}")
+        # Ожидание нужного чекбокса (старая логика) — только для НЕ наборов
+        if not is_set:
+            try:
+                checkbox = self.main_window.child_window(
+                    auto_id="QApplication.MainWindow.centralwidget.Form.frmTasks.scrollArea.qt_scrollarea_viewport.sca.Form.main_frame.edit_frame.edit_task_main_frame.btnUsePrintedDM",
+                    control_type="CheckBox"
+                )
+                target_checkbox_text = "Типографские КМ"
+                log(f"Ожидаем чекбокс '{target_checkbox_text}'...")
+                for _ in range(35):
+                    if checkbox.window_text() == target_checkbox_text:
+                        log("Чекбокс переключился")
+                        break
+                    time.sleep(0.3)
+                else:
+                    log("Чекбокс не переключился вовремя")
+                time.sleep(0.4)
+            except Exception as e:
+                log(f"Ошибка проверки чекбокса: {e}")
 
         unit_search_text = unit_search_text_override
         if aggregation_button_title:
@@ -154,7 +165,6 @@ class DMCManagerBot:
                     self.main_window.type_keys("{ENTER}")
                     time.sleep(0.1)
         else:
-            # Без агрегации – для штучных продуктов "шт.", для наборов "НБР"
             unit_search_text = "НБР" if is_set else " шт."
 
         # Выбор линии
@@ -180,27 +190,29 @@ class DMCManagerBot:
 
         time.sleep(0.5)
 
-        km_checkbox = self.main_window.child_window(
-            auto_id="QApplication.MainWindow.centralwidget.Form.frmTasks.scrollArea.qt_scrollarea_viewport.sca.Form.main_frame.edit_frame.edit_task_main_frame.btnUsePrintedDM",
-            control_type="CheckBox"
-        )
-        km_checkbox.wait("visible", timeout=10)
-        current_km = km_checkbox.window_text()
-        log(f"Текущий тип КМ на форме: '{current_km}', требуется: '{km_type}'")
+        # Проверка и переключение типа КМ — только для НЕ наборов
+        if not is_set:
+            km_checkbox = self.main_window.child_window(
+                auto_id="QApplication.MainWindow.centralwidget.Form.frmTasks.scrollArea.qt_scrollarea_viewport.sca.Form.main_frame.edit_frame.edit_task_main_frame.btnUsePrintedDM",
+                control_type="CheckBox"
+            )
+            km_checkbox.wait("visible", timeout=10)
+            current_km = km_checkbox.window_text()
+            log(f"Текущий тип КМ на форме: '{current_km}', требуется: '{km_type}'")
 
-        if current_km != km_type:
-            log(f"Переключаем чекбокс с '{current_km}' на '{km_type}'")
-            km_checkbox.click()
-            for _ in range(20):
-                if km_checkbox.window_text() == km_type:
-                    log("Чекбокс переключился успешно")
-                    break
-                time.sleep(0.1)
+            if current_km != km_type:
+                log(f"Переключаем чекбокс с '{current_km}' на '{km_type}'")
+                km_checkbox.click()
+                for _ in range(20):
+                    if km_checkbox.window_text() == km_type:
+                        log("Чекбокс переключился успешно")
+                        break
+                    time.sleep(0.1)
+                else:
+                    log("Внимание: не удалось подтвердить переключение чекбокса")
+                time.sleep(0.3)
             else:
-                log("Внимание: не удалось подтвердить переключение чекбокса")
-            time.sleep(0.3)
-        else:
-            log(f"Тип КМ уже '{km_type}', переключение не требуется")
+                log(f"Тип КМ уже '{km_type}', переключение не требуется")
 
         # Поиск спиннера количества
         spinners = [s for s in self.main_window.descendants(control_type="Spinner") if unit_search_text in s.window_text()]
