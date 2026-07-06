@@ -1,620 +1,1028 @@
 # src/gui.py
 
-import sys
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
-import configparser
 import os
 import json
 import subprocess
 import threading
-from pathlib import Path
-from automation import DMCManagerBot
 
-def _get_base_path():
-    if getattr(sys, 'frozen', False):
-        return Path(sys.executable).parent
-    else:
-        return Path(__file__).resolve().parent.parent
+import customtkinter as ctk
+from tkinter import filedialog, messagebox
 
-def _get_data_path():
-    if getattr(sys, 'frozen', False):
-        return Path(sys._MEIPASS) / "data"
-    else:
-        return Path(__file__).resolve().parent.parent / "data"
+import db
+from paths import QUEUE_FILE, LOG_DIR
+from automation import TaskExecutor, calculate_structure, AggregationError, LOG_FILE
+from widgets import CTkAutocompleteEntry
 
-BASE_DIR = _get_base_path()
-DATA_DIR = _get_data_path()
-CONFIG_FILE = str(BASE_DIR / "config.ini")
-PRODUCTS_FILE = str(DATA_DIR / "products.txt")
-LINES_FILE = str(DATA_DIR / "lines.txt")
-QUEUE_FILE = str(BASE_DIR / "queue.json")
-AGGREGATIONS_FILE = str(DATA_DIR / "product_aggregations.json")
-LOG_DIR = BASE_DIR / "logs"
-LOG_FILE = LOG_DIR / "kmtasker_log.txt"
+# Тема оформления зафиксирована — тёмная, без возможности переключения.
+ctk.set_appearance_mode("Dark")
+ctk.set_default_color_theme("blue")
 
-LEVEL_MAP = {"0 уровень": "0", "1 уровень": "1", "2 уровень": "2"}
+QUEUE_FILE = str(QUEUE_FILE)
+
+KM_TYPE_OWN = "Собственные КМ"
+KM_TYPE_PRINTED = "Типографские КМ"
+NO_AGGREGATION = "Без агрегации"
+
+PREVIEW_DEBOUNCE_MS = 400
+
+FONT_TITLE = ("Segoe UI", 20, "bold")
+FONT_SUBTITLE = ("Segoe UI", 12)
+FONT_SECTION = ("Segoe UI", 15, "bold")
+FONT_LABEL = ("Segoe UI", 12)
+FONT_SMALL = ("Segoe UI", 11)
+FONT_ROW_TITLE = ("Segoe UI", 13, "bold")
+FONT_ROW_SUB = ("Segoe UI", 11)
 
 
-class KMTaskerApp(tk.Tk):
+class KMTaskerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("KMTasker — создание задач в DMC Manager")
-        self.geometry("800x660")
-        self.resizable(True, True)
-        self.iconbitmap(default="")
+        self.title("KMTasker")
+        self.geometry("1320x920")
+        self.minsize(1100, 760)
 
-        self._product_filter_after_id = None
-        self._line_filter_after_id = None
+        # ---- состояние ----
+        self.queue_data = {}       # iid -> spec (dict)
+        self.row_frames = {}       # iid -> CTkFrame (карточка в очереди)
+        self.active_iid = None     # выбранное задание (для "запустить выбранное")
+        self._next_id = 1
+        self._preview_after_id = None
+        self._current_gtin = None
+        self.agg_name_widgets = []  # [(box, optionmenu, StringVar, level), ...]
 
-        self.style = ttk.Style(self)
-        self.style.theme_use("clam")
-        self.style.configure("TLabel", font=("Segoe UI", 9))
-        self.style.configure("TButton", font=("Segoe UI", 9))
-        self.style.configure("Green.TButton", background="#4CAF50", foreground="white")
-        self.style.map("Green.TButton", background=[("active", "#45a049"), ("disabled", "#cccccc")])
-        self.style.configure("Red.TButton", background="#f44336", foreground="white")
-        self.style.map("Red.TButton", background=[("active", "#d32f2f")])
-        self.style.configure("TProgressbar", thickness=10)
-        self.style.configure("TCheckbutton", font=("Segoe UI", 9))
+        # Справочники грузим пустыми синхронно (мгновенно), а реальные
+        # данные из БД подтягиваем в фоне сразу после построения интерфейса —
+        # так окно открывается мгновенно, даже если БД недоступна или медленно
+        # отвечает.
+        self.products = []
+        self.lines = []
 
-        # Меню
-        menubar = tk.Menu(self)
-        self.config(menu=menubar)
-        file_menu = tk.Menu(menubar, tearoff=0)
-        file_menu.add_command(label="📤 Экспортировать очередь...", command=self.export_queue)
-        file_menu.add_command(label="📥 Импортировать очередь...", command=self.import_queue)
-        file_menu.add_separator()
-        file_menu.add_command(label="❌ Выход", command=self.on_close)
-        menubar.add_cascade(label="Файл", menu=file_menu)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
 
-        tools_menu = tk.Menu(menubar, tearoff=0)
-        tools_menu.add_command(label="📁 Открыть папку логов", command=self.open_logs)
-        tools_menu.add_command(label="🧹 Очистить лог", command=self.clear_log)
-        menubar.add_cascade(label="Инструменты", menu=tools_menu)
+        self._build_sidebar()
+        self._build_main_area()
 
-        # Загрузка данных
-        self.config = configparser.ConfigParser()
-        self.load_config()
-        self.products = self.load_list(PRODUCTS_FILE, sample=["[00071439457123] Пиво Безалкогольное Роллинг Рок 0,9л"])
-        self.lines = self.load_list(LINES_FILE, sample=["JET", "ТСД"])
-        self.product_aggregations, self.product_types = self.load_aggregations()
-
-        #Фрейм ввода параметров
-        frame_input = ttk.LabelFrame(self, text="Параметры задания")
-        frame_input.pack(fill="x", padx=10, pady=5)
-
-        path_frame = ttk.Frame(frame_input)
-        path_frame.grid(row=0, column=0, columnspan=5, padx=5, pady=5, sticky="we")
-        ttk.Label(path_frame, text="Путь к DMC Manager.exe:").pack(side="left")
-        self.path_var = tk.StringVar(value=self.config.get("Settings", "dmc_manager_path", fallback=""))
-        path_entry = ttk.Entry(path_frame, textvariable=self.path_var)
-        path_entry.pack(side="left", fill="x", expand=True, padx=(5, 0))
-        ttk.Button(path_frame, text="📂 Обзор", command=self.browse_exe).pack(side="left", padx=(5, 0))
-
-        ttk.Label(frame_input, text="Продукт:").grid(row=1, column=0, padx=5, pady=5, sticky="w")
-        self.product_var = tk.StringVar()
-        self.product_combo = ttk.Combobox(frame_input, textvariable=self.product_var, width=25, height=12, values=self.products)
-        self.product_combo.grid(row=1, column=1, padx=5, sticky="we")
-        self.product_combo.bind('<KeyRelease>', self.on_product_keyrelease)
-        self.product_combo.bind('<<ComboboxSelected>>', self.on_product_selected)
-
-        line_frame = ttk.Frame(frame_input)
-        line_frame.grid(row=1, column=3, columnspan=2, padx=5, pady=5, sticky="w")
-        ttk.Label(line_frame, text="Линия:").pack(side="left")
-        self.line_var = tk.StringVar()
-        self.line_combo = ttk.Combobox(line_frame, textvariable=self.line_var, width=20, height=12, values=self.lines)
-        self.line_combo.pack(side="left", padx=(5, 0))
-        self.line_combo.bind('<KeyRelease>', self.on_line_keyrelease)
-
-        ttk.Label(frame_input, text="Кол-во:").grid(row=2, column=0, padx=5, pady=5, sticky="w")
-        self.quantity_var = tk.StringVar(value="1")
-        ttk.Spinbox(frame_input, from_=1, to=9999, textvariable=self.quantity_var, width=10).grid(row=2, column=1, padx=5, sticky="w")
-
-        ttk.Label(frame_input, text="Агрегация:").grid(row=2, column=2, padx=5, pady=5, sticky="e")
-        self.aggregation_var = tk.StringVar(value="КМ")
-        self.aggregation_combo = ttk.Combobox(frame_input, textvariable=self.aggregation_var,
-                                              values=["КМ"], state="readonly", width=12)
-        self.aggregation_combo.grid(row=2, column=3, padx=5, sticky="w")
-        self.aggregation_combo.bind('<<ComboboxSelected>>', self.on_aggregation_selected)
-
-        self.subtype_var = tk.StringVar()
-        self.subtype_combo = ttk.Combobox(frame_input, textvariable=self.subtype_var,
-                                          values=[], state="readonly", width=10)
-        self.subtype_combo.grid(row=2, column=4, padx=5, sticky="w")
-        self.subtype_combo.grid_remove()
-
-        self.km_type_label = ttk.Label(frame_input, text="Тип КМ:")
-        self.km_type_label.grid(row=3, column=2, padx=5, pady=5, sticky="e")
-        self.km_type_var = tk.StringVar(value="Собственные КМ")
-        self.km_type_combo = ttk.Combobox(frame_input, textvariable=self.km_type_var,
-                                          values=["Собственные КМ", "Типографские КМ"],
-                                          state="readonly", width=16)
-        self.km_type_combo.grid(row=3, column=3, padx=5, pady=5, sticky="w")
-        self.km_type_label.grid_remove()
-        self.km_type_combo.grid_remove()
-
-        frame_input.columnconfigure(1, weight=1)
-        frame_input.columnconfigure(4, weight=1)
-
-        #Очередь заданий
-        frame_queue = ttk.LabelFrame(self, text="📋 Очередь заданий")
-        frame_queue.pack(fill="both", expand=True, padx=10, pady=5)
-
-        columns = ("Продукт", "Линия", "Агрегация", "Количество", "ТипКМ")
-        self.tree = ttk.Treeview(frame_queue, columns=columns, show="headings", height=6)
-        self.tree.heading("Продукт", text="Продукт")
-        self.tree.heading("Линия", text="Линия")
-        self.tree.heading("Агрегация", text="Агрегация")
-        self.tree.heading("Количество", text="Количество")
-        self.tree.heading("ТипКМ", text="Тип КМ")
-        self.tree.column("Продукт", width=220)
-        self.tree.column("Линия", width=140)
-        self.tree.column("Агрегация", width=110)
-        self.tree.column("Количество", width=80)
-        self.tree.column("ТипКМ", width=100, stretch=True)
-        self.tree.pack(side="left", fill="both", expand=True)
-
-        scrollbar = ttk.Scrollbar(frame_queue, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
-        self.tree.bind("<Button-3>", self.show_context_menu)
-
-        btn_frame = ttk.Frame(self)
-        btn_frame.pack(fill="x", padx=10, pady=5)
-        ttk.Button(btn_frame, text="➕ Добавить в очередь", command=self.add_to_queue).pack(side="left", padx=5)
-        ttk.Button(btn_frame, text="✏️ Изменить", command=self.edit_task).pack(side="left", padx=5)
-        ttk.Button(btn_frame, text="🗑️ Удалить выбранное", command=self.remove_from_queue).pack(side="left", padx=5)
-        ttk.Button(btn_frame, text="🧹 Очистить очередь", command=self.clear_queue).pack(side="left", padx=5)
-
-        run_frame = ttk.Frame(self)
-        run_frame.pack(fill="x", padx=10, pady=5)
-        self.run_single_btn = ttk.Button(run_frame, text="▶️ Запустить выбранное задание", style="Green.TButton", command=self.start_single_task)
-        self.run_single_btn.pack(side="left", padx=5)
-        self.run_queue_btn = ttk.Button(run_frame, text="🚀 Запустить очередь", style="Green.TButton", command=self.start_queue)
-        self.run_queue_btn.pack(side="left", padx=5)
-
-        self.close_app_var = tk.BooleanVar(value=True)
-        self.close_app_check = ttk.Checkbutton(
-            run_frame,
-            text="Закрыть DMC Manager после выполнения",
-            variable=self.close_app_var
-        )
-        self.close_app_check.pack(side="left", padx=10)
-
-        self.progress = ttk.Progressbar(self, orient="horizontal", mode="determinate")
-        self.progress.pack(fill="x", padx=10, pady=(5, 0))
-        self.task_status = ttk.Label(self, text="", foreground="gray")
-        self.task_status.pack(pady=(0, 5))
-        self.status_var = tk.StringVar(value="Готов к работе")
-        ttk.Label(self, textvariable=self.status_var, foreground="gray").pack(pady=(0, 5))
-
-        self.after(100, self.auto_load_queue)
+        self.after(150, self.auto_load_queue)
+        self.after(50, lambda: self._async_reload_reference_data("Справочники загружены"))
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
-    def _get_base_path(self):
-        if getattr(sys, 'frozen', False):
-            return Path(sys.executable).parent
+        # CustomTkinter асинхронно пересчитывает DPI-масштабирование сразу
+        # после старта и это может само сбросить развёрнутое состояние окна
+        # обратно в оконный режим. Поэтому применяем "zoomed" не один раз
+        # сразу, а несколько раз с нарастающей задержкой — так, чтобы
+        # последнее применение произошло уже ПОСЛЕ этого пересчёта.
+        for delay in (0, 150, 400, 900):
+            self.after(delay, self._maximize_window)
+
+    def _maximize_window(self):
+        """Разворачивает окно на весь экран (с сохранением рамки/заголовка —
+        обычное максимизированное окно, а не borderless-fullscreen)."""
+        try:
+            self.state("zoomed")  # Windows
+        except Exception:
+            try:
+                self.attributes("-zoomed", True)  # некоторые Linux-DE
+            except Exception:
+                pass
+
+    # ======================================================================
+    # Общий помощник для модальных диалогов (редактирование задания,
+    # настройки БД). Кнопки свернуть/развернуть/изменить размер НЕ убираем —
+    # вместо этого мягко возвращаем окно в фокус и коротко предупреждаем,
+    # если пользователь пытается свернуть его или переключиться на главное
+    # окно, пока диалог открыт.
+    # ======================================================================
+    def _setup_modal_dialog(self, win, width, height):
+        win.geometry(f"{width}x{height}")
+        # Не даём уменьшить окно настолько, чтобы кнопки внизу пропали —
+        # но при этом окно остаётся resizable, можно увеличивать.
+        win.minsize(width, height)
+        win.grab_set()
+
+        state = {"warned_at": 0}
+
+        def notice(text):
+            import time as _time
+            now = _time.time()
+            if now - state["warned_at"] < 1.2:
+                return  # не спамим предупреждениями чаще раза в секунду
+            state["warned_at"] = now
+            try:
+                win.bell()
+            except Exception:
+                pass
+            label = ctk.CTkLabel(
+                win, text=text, fg_color="#c62828", text_color="white",
+                corner_radius=8, font=FONT_LABEL,
+            )
+            label.place(relx=0.5, rely=0.03, anchor="n")
+            win.after(1800, lambda: label.destroy() if label.winfo_exists() else None)
+
+        def on_focus_out(event):
+            if event.widget is not win:
+                return
+
+            def check():
+                if not win.winfo_exists():
+                    return
+                focused = win.focus_get()
+                if focused is None or str(focused).find(str(win)) != 0:
+                    win.lift()
+                    win.focus_force()
+                    notice("Сначала закройте это окно, чтобы вернуться к основному")
+
+            win.after(120, check)
+
+        def on_unmap(event):
+            if event.widget is not win:
+                return
+
+            def restore():
+                if not win.winfo_exists():
+                    return  # окно уже закрыто/уничтожено — это не попытка свернуть
+                win.deiconify()
+                win.lift()
+                win.focus_force()
+                notice("Это окно нельзя свернуть, пока оно открыто")
+
+            win.after(10, restore)
+
+        win.bind("<FocusOut>", on_focus_out)
+        win.bind("<Unmap>", on_unmap)
+
+
+    # ======================================================================
+    # Сайдбар
+    # ======================================================================
+    def _build_sidebar(self):
+        sidebar = ctk.CTkFrame(self, width=230, corner_radius=0)
+        sidebar.grid(row=0, column=0, sticky="nswe")
+        sidebar.grid_propagate(False)
+
+        ctk.CTkLabel(sidebar, text="📦 KMTasker", font=FONT_TITLE).pack(padx=20, pady=(24, 0), anchor="w")
+        ctk.CTkLabel(sidebar, text="Создание заданий в БД", font=FONT_SUBTITLE,
+                     text_color="gray55").pack(padx=20, pady=(0, 20), anchor="w")
+
+        ctk.CTkFrame(sidebar, height=1, fg_color="gray30").pack(fill="x", padx=16, pady=(0, 16))
+
+        def side_btn(text, command):
+            return ctk.CTkButton(
+                sidebar, text=text, command=command, anchor="w",
+                fg_color="transparent", text_color="gray90",
+                hover_color="gray25", font=FONT_LABEL, height=38,
+            )
+
+        side_btn("🔄  Обновить справочники", self.refresh_reference_data).pack(fill="x", padx=12, pady=3)
+        side_btn("📤  Экспорт очереди", self.export_queue).pack(fill="x", padx=12, pady=3)
+        side_btn("📥  Импорт очереди", self.import_queue).pack(fill="x", padx=12, pady=3)
+        side_btn("🧹  Очистить очередь", self.clear_queue).pack(fill="x", padx=12, pady=3)
+        ctk.CTkFrame(sidebar, height=1, fg_color="gray30").pack(fill="x", padx=16, pady=16)
+        side_btn("⚙️  Настройки БД", self.open_db_settings).pack(fill="x", padx=12, pady=3)
+        side_btn("📁  Открыть папку логов", self.open_logs).pack(fill="x", padx=12, pady=3)
+        side_btn("🗑️  Очистить лог", self.clear_log).pack(fill="x", padx=12, pady=3)
+
+    # ======================================================================
+    # Основная область
+    # ======================================================================
+    def _build_main_area(self):
+        main = ctk.CTkFrame(self, fg_color="transparent")
+        main.grid(row=0, column=1, sticky="nswe", padx=20, pady=20)
+        main.grid_rowconfigure(1, weight=1)  # очередь занимает всё оставшееся место
+        main.grid_columnconfigure(0, weight=1)
+
+        self._build_task_form(main)
+        self._build_queue_section(main)
+        self._build_run_bar(main)
+
+    # ---------------- Карточка "Новое задание" ----------------
+    def _build_task_form(self, parent):
+        card = ctk.CTkFrame(parent, corner_radius=14)
+        card.grid(row=0, column=0, sticky="we", pady=(0, 16))
+        card.grid_columnconfigure((0, 1), weight=1)
+
+        ctk.CTkLabel(card, text="Новое задание", font=FONT_SECTION).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=20, pady=(16, 10))
+
+        ctk.CTkLabel(card, text="Продукт", font=FONT_LABEL).grid(row=1, column=0, sticky="w", padx=20)
+        self.product_field = CTkAutocompleteEntry(
+            card, values=self.products, width=380,
+            placeholder_text="Начните вводить название...",
+            on_select=self.on_product_selected,
+        )
+        self.product_field.grid(row=2, column=0, sticky="we", padx=20, pady=(2, 14))
+
+        ctk.CTkLabel(card, text="Линия", font=FONT_LABEL).grid(row=1, column=1, sticky="w", padx=20)
+        self.line_field = CTkAutocompleteEntry(
+            card, values=self.lines, width=280,
+            placeholder_text="Название линии...",
+            on_select=lambda v: None,
+        )
+        self.line_field.grid(row=2, column=1, sticky="we", padx=20, pady=(2, 14))
+
+        row3 = ctk.CTkFrame(card, fg_color="transparent")
+        row3.grid(row=3, column=0, columnspan=2, sticky="we", padx=20, pady=(0, 4))
+
+        level_box = ctk.CTkFrame(row3, fg_color="transparent")
+        level_box.pack(side="left", padx=(0, 24))
+        ctk.CTkLabel(level_box, text="Уровень агрегации", font=FONT_LABEL).pack(anchor="w")
+        self.level_var = ctk.StringVar(value=NO_AGGREGATION)
+        self.level_menu = ctk.CTkOptionMenu(
+            level_box, values=[NO_AGGREGATION], variable=self.level_var,
+            command=self.on_level_selected, width=170,
+        )
+        self.level_menu.pack(anchor="w", pady=(4, 0))
+
+        qty_box = ctk.CTkFrame(row3, fg_color="transparent")
+        qty_box.pack(side="left", padx=(0, 24))
+        ctk.CTkLabel(qty_box, text="Количество", font=FONT_LABEL).pack(anchor="w")
+        qty_stepper = ctk.CTkFrame(qty_box, fg_color="transparent")
+        qty_stepper.pack(anchor="w", pady=(4, 0))
+        self.quantity_var = ctk.StringVar(value="1")
+        ctk.CTkButton(qty_stepper, text="\u2212", width=32, height=32,
+                      command=lambda: self._step_quantity(-1)).pack(side="left")
+        ctk.CTkEntry(qty_stepper, textvariable=self.quantity_var, width=64, height=32,
+                     justify="center").pack(side="left", padx=6)
+        ctk.CTkButton(qty_stepper, text="+", width=32, height=32,
+                      command=lambda: self._step_quantity(1)).pack(side="left")
+        self.quantity_var.trace_add("write", lambda *a: self._schedule_preview_update())
+
+        km_box = ctk.CTkFrame(row3, fg_color="transparent")
+        km_box.pack(side="left", padx=(0, 24))
+        ctk.CTkLabel(km_box, text="Тип КМ", font=FONT_LABEL).pack(anchor="w")
+        self.km_type_switch_var = ctk.BooleanVar(value=False)
+        self.km_switch_label_var = ctk.StringVar(value=KM_TYPE_OWN)
+        switch_row = ctk.CTkFrame(km_box, fg_color="transparent")
+        switch_row.pack(anchor="w", pady=(6, 0))
+        ctk.CTkSwitch(
+            switch_row, text="", variable=self.km_type_switch_var,
+            onvalue=True, offvalue=False, command=self._on_km_switch, width=40,
+        ).pack(side="left")
+        ctk.CTkLabel(switch_row, textvariable=self.km_switch_label_var, font=FONT_LABEL).pack(side="left", padx=(8, 0))
+
+        preview_box = ctk.CTkFrame(row3, fg_color="transparent")
+        preview_box.pack(side="right")
+        self.preview_var = ctk.StringVar(value="Итого КМ: \u2014")
+        ctk.CTkLabel(preview_box, textvariable=self.preview_var, font=("Segoe UI", 15, "bold"),
+                     text_color="#4caf50").pack(anchor="e")
+
+        self.agg_names_frame = ctk.CTkFrame(card, fg_color="transparent")
+        self.agg_names_frame.grid(row=4, column=0, columnspan=2, sticky="we", padx=20, pady=(6, 4))
+
+        add_row = ctk.CTkFrame(card, fg_color="transparent")
+        add_row.grid(row=5, column=0, columnspan=2, sticky="we", padx=20, pady=(10, 18))
+        ctk.CTkButton(
+            add_row, text="\u2795  Добавить в очередь", command=self.add_to_queue,
+            height=40, font=("Segoe UI", 13, "bold"),
+        ).pack(side="right")
+
+    def _on_km_switch(self):
+        self.km_switch_label_var.set(KM_TYPE_PRINTED if self.km_type_switch_var.get() else KM_TYPE_OWN)
+
+    def _step_quantity(self, delta):
+        try:
+            v = int(self.quantity_var.get())
+        except ValueError:
+            v = 1
+        v = max(1, v + delta)
+        self.quantity_var.set(str(v))
+
+    # ---------------- Секция очереди ----------------
+    def _build_queue_section(self, parent):
+        section = ctk.CTkFrame(parent, corner_radius=14)
+        section.grid(row=1, column=0, sticky="nswe", pady=(0, 16))
+        section.grid_rowconfigure(1, weight=1)
+        section.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(section, text="\U0001F4CB Очередь заданий", font=FONT_SECTION).grid(
+            row=0, column=0, sticky="w", padx=20, pady=(16, 8))
+
+        # Минимальная высота задана явно, чтобы блок сразу открывался
+        # достаточно большим и в нём было видно хотя бы 3-4 задания.
+        self.queue_scroll = ctk.CTkScrollableFrame(section, fg_color="transparent", height=340)
+        self.queue_scroll.grid(row=1, column=0, sticky="nswe", padx=12, pady=(0, 12))
+        self.queue_scroll.grid_columnconfigure(0, weight=1)
+
+        self._refresh_queue_view()
+
+    # ---------------- Нижняя панель запуска ----------------
+    def _build_run_bar(self, parent):
+        bar = ctk.CTkFrame(parent, corner_radius=14)
+        bar.grid(row=2, column=0, sticky="we")
+
+        btn_row = ctk.CTkFrame(bar, fg_color="transparent")
+        btn_row.pack(fill="x", padx=16, pady=(14, 6))
+
+        self.run_single_btn = ctk.CTkButton(
+            btn_row, text="\u25B6\uFE0F  Запустить выбранное", command=self.start_single_task,
+            fg_color="#2e7d32", hover_color="#1b5e20", height=40, font=("Segoe UI", 13, "bold"),
+        )
+        self.run_single_btn.pack(side="left", padx=(0, 10))
+
+        self.run_queue_btn = ctk.CTkButton(
+            btn_row, text="\U0001F680  Запустить очередь", command=self.start_queue,
+            fg_color="#2e7d32", hover_color="#1b5e20", height=40, font=("Segoe UI", 13, "bold"),
+        )
+        self.run_queue_btn.pack(side="left")
+
+        self.progress = ctk.CTkProgressBar(bar, height=10)
+        self.progress.set(0)
+        self.progress.pack(fill="x", padx=16, pady=(4, 4))
+
+        self.task_status = ctk.CTkLabel(bar, text="", font=FONT_SMALL, text_color="gray55")
+        self.task_status.pack(padx=16, anchor="w")
+
+        self.status_var = ctk.StringVar(value="Готов к работе")
+        ctk.CTkLabel(bar, textvariable=self.status_var, font=FONT_SMALL, text_color="gray55").pack(
+            padx=16, pady=(0, 12), anchor="w")
+
+    # ======================================================================
+    # Загрузка справочников из БД
+    # ======================================================================
+    def _load_reference_data(self, show_errors=False):
+        """Синхронная загрузка — используется только там, где обязательно
+        нужно дождаться результата (например, при сохранении задания)."""
+        try:
+            self.products = db.fetch_products()
+        except Exception as e:
+            self.products = []
+            if show_errors:
+                messagebox.showerror("Ошибка БД", f"Не удалось загрузить список продуктов:\n{e}")
+        try:
+            self.lines = db.fetch_lines()
+        except Exception as e:
+            self.lines = []
+            if show_errors:
+                messagebox.showerror("Ошибка БД", f"Не удалось загрузить список линий:\n{e}")
+
+    def refresh_reference_data(self):
+        """Кнопка в сайдбаре — обновляет справочники в фоне, не блокируя окно."""
+        self._async_reload_reference_data("Справочники обновлены из БД")
+
+    def _async_reload_reference_data(self, ok_status):
+        self.status_var.set("Загрузка справочников из БД...")
+
+        def worker():
+            try:
+                products = db.fetch_products()
+                lines = db.fetch_lines()
+                err = None
+            except Exception as e:
+                products, lines, err = [], [], str(e)
+            self.after(0, lambda: self._apply_reference_data(products, lines, err, ok_status))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_reference_data(self, products, lines, err, ok_status):
+        self.products = products
+        self.lines = lines
+        self.product_field.set_values(products)
+        self.line_field.set_values(lines)
+        if err:
+            self.status_var.set("Не удалось загрузить справочники из БД")
+            messagebox.showerror(
+                "Ошибка БД",
+                f"Не удалось загрузить справочники:\n{err}\n\n"
+                "Проверьте настройки подключения (⚙️ Настройки БД).",
+            )
         else:
-            return Path(__file__).resolve().parent.parent
+            self.status_var.set(ok_status)
 
-    def _get_data_path(self):
-        if getattr(sys, 'frozen', False):
-            return Path(sys._MEIPASS) / "data"
-        else:
-            return Path(__file__).resolve().parent.parent / "data"
+    # ======================================================================
+    # Настройки подключения к БД
+    # ======================================================================
+    def open_db_settings(self):
+        current = db.get_db_settings()
 
-    #Загрузка конфигураций
-    def load_config(self):
-        if os.path.exists(CONFIG_FILE):
-            self.config.read(CONFIG_FILE)
-        else:
-            self.config["Settings"] = {"dmc_manager_path": ""}
-        if not self.config.has_section("Settings"):
-            self.config.add_section("Settings")
-        if "dmc_manager_path" not in self.config["Settings"]:
-            self.config["Settings"]["dmc_manager_path"] = ""
+        win = ctk.CTkToplevel(self)
+        win.title("Настройки подключения к БД")
+        self._setup_modal_dialog(win, 480, 520)
 
-    def save_config(self):
-        self.config["Settings"]["dmc_manager_path"] = self.path_var.get()
-        with open(CONFIG_FILE, "w") as f:
-            self.config.write(f)
+        # Кнопки пакуем СНИЗУ и ПЕРВЫМИ — так они гарантированно остаются
+        # видимыми, даже если содержимого выше окажется больше ожидаемого.
+        btns = ctk.CTkFrame(win, fg_color="transparent")
+        btns.pack(side="bottom", pady=16)
 
-    def load_list(self, filename, sample=None):
-        if os.path.exists(filename):
-            with open(filename, "r", encoding="utf-8") as f:
-                items = [line.strip() for line in f if line.strip()]
-            return items
-        else:
-            if sample:
-                with open(filename, "w", encoding="utf-8") as f:
-                    f.write("\n".join(sample))
-                return sample
-            return []
+        status_label = ctk.CTkLabel(win, text="", font=FONT_SMALL, wraplength=420, justify="left")
+        status_label.pack(side="bottom", padx=24, pady=(4, 0), anchor="w")
 
-    def load_aggregations(self):
-        product_types = {}
-        if os.path.exists(AGGREGATIONS_FILE):
-            with open(AGGREGATIONS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            for product, info in data.items():
-                product_types[product] = info.get("type", "normal")
-            return data, product_types
-        else:
-            default = {
-                "[07665585002196] МАСТ Минеральная водица": {
-                    "type": "normal",
-                    "0": {
-                        "button_title": "Коробка [6]",
-                        "unit_search_text": "кор",
-                        "variants": {}
-                    },
-                    "1": {
-                        "button_title": "Гофрокороб [24]",
-                        "unit_search_text": "гофрокороб",
-                        "variants": {}
-                    },
-                    "2": {
-                        "button_title": "Паллета [144]",
-                        "unit_search_text": "палл",
-                        "variants": {}
-                    }
-                }
-            }
-            with open(AGGREGATIONS_FILE, "w", encoding="utf-8") as f:
-                json.dump(default, f, ensure_ascii=False, indent=2)
-            for product, info in default.items():
-                product_types[product] = info.get("type", "normal")
-            return default, product_types
+        content = ctk.CTkFrame(win, fg_color="transparent")
+        content.pack(side="top", fill="both", expand=True)
 
-    #Обновление агрегаций
-    def _get_aggregation_values(self, product):
-        if product in self.product_aggregations:
-            agg_data = self.product_aggregations[product]
-            levels = []
-            for key in sorted(agg_data.keys(), key=lambda k: int(k) if k.isdigit() else 999):
-                if key in ("type",):
-                    continue
-                levels.append(f"{key} уровень" if key.isdigit() else key)
-            return ["КМ"] + levels
-        return ["КМ"]
+        fields = {}
 
-    def update_aggregation_levels(self):
-        product = self.product_var.get().strip()
-        agg_values = self._get_aggregation_values(product)
-        self.aggregation_combo['values'] = agg_values
+        def add_field(label_text, key, show=None):
+            ctk.CTkLabel(content, text=label_text, font=FONT_LABEL).pack(anchor="w", padx=24, pady=(14, 2))
+            var = ctk.StringVar(value=str(current.get(key, "")))
+            entry = ctk.CTkEntry(content, textvariable=var, width=420, show=show)
+            entry.pack(padx=24, fill="x")
+            fields[key] = var
 
-        ptype = self.product_types.get(product, "normal")
-        if ptype == "set":
-            self.aggregation_combo.config(state="disabled")
-            self.aggregation_var.set("КМ")
-            self.hide_subtype()
-            self.km_type_label.grid_remove()
-            self.km_type_combo.grid_remove()
-            return
-        else:
-            self.aggregation_combo.config(state="readonly")
-            if self.aggregation_var.get() not in agg_values:
-                self.aggregation_var.set("КМ")
-                self.hide_subtype()
+        add_field("Хост (host)", "host")
+        add_field("Порт (port)", "port")
+        add_field("Имя базы данных (dbname)", "dbname")
+        add_field("Пользователь (user)", "user")
+        add_field("Пароль (password)", "password", show="*")
 
-        if ptype == "normal":
-            self.km_type_label.grid()
-            self.km_type_combo.grid()
-            if self.km_type_var.get() not in ("Собственные КМ", "Типографские КМ"):
-                self.km_type_var.set("Собственные КМ")
-        else:
-            self.km_type_label.grid_remove()
-            self.km_type_combo.grid_remove()
+        buttons = {}
 
-        self.hide_subtype()
+        def set_buttons_busy(busy):
+            state = "disabled" if busy else "normal"
+            for b in buttons.values():
+                b.configure(state=state)
 
-    def on_aggregation_selected(self, event=None):
-        agg_display = self.aggregation_var.get()
-        product = self.product_var.get().strip()
-        if agg_display == "0 уровень" and product in self.product_aggregations:
-            agg_data = self.product_aggregations[product].get("0", {})
-            variants = agg_data.get("variants", {})
-            if variants:
-                self.subtype_combo['values'] = list(variants.keys())
-                self.subtype_var.set(list(variants.keys())[0])
-                self.subtype_combo.grid()
+        def do_test():
+            # Важно: проверяем именно то, что СЕЙЧАС введено в полях,
+            # а не сохранённые ранее настройки.
+            host = fields["host"].get().strip()
+            port = fields["port"].get().strip()
+            dbname = fields["dbname"].get().strip()
+            user = fields["user"].get().strip()
+            password = fields["password"].get()
+
+            status_label.configure(text="Проверка подключения...", text_color="gray70")
+            set_buttons_busy(True)
+
+            def worker():
+                ok, err = db.test_connection_with(host, port, dbname, user, password)
+                win.after(0, lambda: on_test_done(ok, err))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def on_test_done(ok, err):
+            set_buttons_busy(False)
+            if ok:
+                status_label.configure(text="✅ Подключение успешно", text_color="#4caf50")
             else:
-                self.hide_subtype()
-        else:
-            self.hide_subtype()
+                status_label.configure(text=f"❌ Ошибка подключения: {err}", text_color="#e57373")
 
-    def hide_subtype(self):
-        self.subtype_combo.grid_remove()
-        self.subtype_var.set("")
+        def do_save():
+            host = fields["host"].get().strip()
+            port = fields["port"].get().strip()
+            dbname = fields["dbname"].get().strip()
+            user = fields["user"].get().strip()
+            password = fields["password"].get()
+            if not host or not port or not dbname or not user:
+                status_label.configure(text="Заполните хост, порт, имя БД и пользователя.", text_color="#e57373")
+                return
+            db.save_db_settings(host, port, dbname, user, password)
+            win.destroy()
+            # Обновление справочников идёт уже после закрытия окна и не
+            # блокирует его — если новые данные неверны, ошибка появится
+            # отдельным всплывающим окном через несколько секунд, а не
+            # "подвесит" диалог настроек.
+            self._async_reload_reference_data("Справочники обновлены из БД")
 
-    def on_product_selected(self, event=None):
-        self.update_aggregation_levels()
+        buttons["test"] = ctk.CTkButton(btns, text="Проверить подключение", command=do_test, width=190)
+        buttons["save"] = ctk.CTkButton(btns, text="💾 Сохранить", command=do_save, width=130)
+        buttons["cancel"] = ctk.CTkButton(btns, text="Отмена", command=win.destroy, width=100,
+                                           fg_color="gray40", hover_color="gray30")
+        for b in (buttons["test"], buttons["save"], buttons["cancel"]):
+            b.pack(side="left", padx=6)
 
-    def on_product_keyrelease(self, event=None):
-        if self._product_filter_after_id:
-            self.after_cancel(self._product_filter_after_id)
-        self._product_filter_after_id = self.after(300, self._filter_products)
 
-    def _filter_products(self):
-        typed = self.product_var.get().lower()
-        if typed == '':
-            self.product_combo['values'] = self.products
-        else:
-            filtered = [p for p in self.products if typed in p.lower()]
-            self.product_combo['values'] = filtered
-        self.product_combo.tk.call('ttk::combobox::Post', self.product_combo)
-        self.update_aggregation_levels()
+    # ======================================================================
+    # Продукт / уровень агрегации / динамические поля
+    # ======================================================================
+    def on_product_selected(self, value=None):
+        self._refresh_levels_for_product()
 
-    def on_line_keyrelease(self, event=None):
-        if self._line_filter_after_id:
-            self.after_cancel(self._line_filter_after_id)
-        self._line_filter_after_id = self.after(300, self._filter_lines)
+    def _refresh_levels_for_product(self):
+        product = self.product_field.get().strip()
+        self._current_gtin = None
+        levels = []
+        if product:
+            try:
+                self._current_gtin = db.fetch_gtin(product)
+                if self._current_gtin:
+                    levels = db.fetch_aggregation_levels(self._current_gtin)
+            except Exception as e:
+                messagebox.showerror("Ошибка БД", f"Не удалось получить агрегаты продукта:\n{e}")
 
-    def _filter_lines(self):
-        typed = self.line_var.get().lower()
-        if typed == '':
-            self.line_combo['values'] = self.lines
-        else:
-            filtered = [l for l in self.lines if typed in l.lower()]
-            self.line_combo['values'] = filtered
-        self.line_combo.tk.call('ttk::combobox::Post', self.line_combo)
+        values = [NO_AGGREGATION] + [f"{lv} уровень" for lv in levels]
+        self.level_menu.configure(values=values)
+        self.level_var.set(NO_AGGREGATION)
+        self._rebuild_agg_name_widgets(None)
+        self._schedule_preview_update()
 
-    def browse_exe(self):
-        filepath = filedialog.askopenfilename(title="Выберите DMC Manager.exe",
-                                              filetypes=[("Исполняемые файлы", "*.exe"), ("Все файлы", "*.*")])
-        if filepath:
-            self.path_var.set(filepath)
+    def _get_selected_level(self):
+        val = self.level_var.get().strip()
+        if not val or val == NO_AGGREGATION:
+            return None
+        try:
+            return int(val.split(" ")[0])
+        except (ValueError, IndexError):
+            return None
 
-    #Очередь
-    def add_to_queue(self):
-        product = self.product_var.get().strip()
-        line = self.line_var.get().strip()
-        aggregation = self.aggregation_var.get().strip()
-        subtype = self.subtype_var.get().strip() if self.subtype_combo.winfo_ismapped() else ""
-        display_agg = aggregation
-        if subtype:
-            display_agg = f"{aggregation} ({subtype})"
+    def on_level_selected(self, value=None):
+        level = self._get_selected_level()
+        self._rebuild_agg_name_widgets(level)
+        self._schedule_preview_update()
+
+    def _rebuild_agg_name_widgets(self, level):
+        for w in self.agg_names_frame.winfo_children():
+            w.destroy()
+        self.agg_name_widgets = []
+
+        if level is None:
+            return
+
+        for lv in range(0, level + 1):
+            box = ctk.CTkFrame(self.agg_names_frame, fg_color="transparent")
+            box.pack(side="left", padx=(0, 20))
+            ctk.CTkLabel(box, text=f"Агрегат {lv} ур.", font=FONT_LABEL).pack(anchor="w")
+
+            names = []
+            if self._current_gtin:
+                try:
+                    names = db.fetch_aggregate_names(self._current_gtin, lv)
+                except Exception as e:
+                    messagebox.showerror("Ошибка БД", f"Не удалось получить агрегаты уровня {lv}:\n{e}")
+
+            var = ctk.StringVar(value=(names[0] if names else ""))
+            menu = ctk.CTkOptionMenu(
+                box, values=(names if names else ["\u2014"]), variable=var,
+                command=lambda v: self._schedule_preview_update(), width=190,
+            )
+            menu.pack(anchor="w", pady=(4, 0))
+            self.agg_name_widgets.append((box, menu, var, lv))
+
+    def _get_current_agg_names(self):
+        return {lv: var.get().strip() for (box, menu, var, lv) in self.agg_name_widgets}
+
+    # ======================================================================
+    # Предпросмотр итогового количества КМ
+    # ======================================================================
+    def _schedule_preview_update(self):
+        if self._preview_after_id:
+            self.after_cancel(self._preview_after_id)
+        self._preview_after_id = self.after(PREVIEW_DEBOUNCE_MS, self._update_amount_preview)
+
+    def _update_amount_preview(self):
+        try:
+            quantity = int(self.quantity_var.get())
+        except ValueError:
+            self.preview_var.set("Итого КМ: \u2014")
+            return
+
+        level = self._get_selected_level()
+        if level is None:
+            self.preview_var.set(f"Итого КМ: {quantity}")
+            return
+        if not self._current_gtin:
+            self.preview_var.set("Итого КМ: \u2014")
+            return
+
+        agg_names = self._get_current_agg_names()
+        try:
+            amount, _, _ = calculate_structure(self._current_gtin, level, agg_names, quantity)
+            self.preview_var.set(f"Итого КМ: {amount}")
+        except AggregationError:
+            self.preview_var.set("Итого КМ: \u2014")
+        except Exception:
+            self.preview_var.set("Итого КМ: \u2014")
+
+    # ======================================================================
+    # Проверка существования продукта/линии в справочниках
+    # ======================================================================
+    def _resolve_existing(self, value, known_values):
+        """Регистронезависимо ищет value среди known_values.
+        Возвращает точное значение из списка либо None, если такого нет."""
+        value_norm = value.strip().lower()
+        for v in known_values:
+            if v.lower() == value_norm:
+                return v
+        return None
+
+    # ======================================================================
+    # Сбор / валидация формы -> spec
+    # ======================================================================
+    def _build_spec_from_form(self):
+        product_typed = self.product_field.get().strip()
+        line_typed = self.line_field.get().strip()
+        if not product_typed or not line_typed:
+            messagebox.showerror("Ошибка", "Выберите продукт и линию")
+            return None
+
+        product = self._resolve_existing(product_typed, self.products)
+        if product is None:
+            messagebox.showerror(
+                "Ошибка",
+                f"Продукт «{product_typed}» не найден в справочнике.\n"
+                "Выберите вариант из выпадающего списка.",
+            )
+            return None
+
+        line = self._resolve_existing(line_typed, self.lines)
+        if line is None:
+            messagebox.showerror(
+                "Ошибка",
+                f"Линия «{line_typed}» не найдена в справочнике.\n"
+                "Выберите вариант из выпадающего списка.",
+            )
+            return None
+
         try:
             quantity = int(self.quantity_var.get())
             if quantity < 1:
                 raise ValueError
         except ValueError:
             messagebox.showerror("Ошибка", "Количество должно быть целым положительным числом")
-            return
-        if not product or not line:
-            messagebox.showerror("Ошибка", "Заполните продукт и линию")
-            return
-        km_type = self.km_type_var.get()
-        self.tree.insert("", "end", values=(product, line, display_agg, quantity, km_type))
-        self.status_var.set(f"Добавлено: {product[:40]}...")
+            return None
 
-    def remove_from_queue(self):
-        selected = self.tree.selection()
-        if not selected:
+        level = self._get_selected_level()
+        agg_names = {}
+        if level is not None:
+            agg_names = self._get_current_agg_names()
+            for lv in range(0, level + 1):
+                if not agg_names.get(lv):
+                    messagebox.showerror("Ошибка", f"Выберите агрегат уровня {lv}")
+                    return None
+
+        use_printed_dm = bool(self.km_type_switch_var.get())
+
+        spec = {
+            "product": product,
+            "line": line,
+            "level": level,
+            "agg_names": agg_names,
+            "quantity": quantity,
+            "use_printed_dm": use_printed_dm,
+        }
+        spec["_amount"] = self._compute_amount_for_spec(spec)
+        return spec
+
+    @staticmethod
+    def _build_agg_display(level, agg_names):
+        if level is None:
+            return NO_AGGREGATION
+        parts = [f"{lv}ур:{agg_names.get(lv, '')}" for lv in range(0, level + 1)]
+        return ", ".join(parts)
+
+    def _compute_amount_for_spec(self, spec):
+        try:
+            if spec["level"] is None:
+                return spec["quantity"]
+            gtin = db.fetch_gtin(spec["product"])
+            if not gtin:
+                return "?"
+            amount, _, _ = calculate_structure(gtin, spec["level"], spec["agg_names"], spec["quantity"])
+            return amount
+        except Exception:
+            return "?"
+
+    # ======================================================================
+    # Очередь: рендеринг карточек
+    # ======================================================================
+    def _refresh_queue_view(self):
+        for w in self.queue_scroll.winfo_children():
+            w.destroy()
+        self.row_frames = {}
+
+        if not self.queue_data:
+            ctk.CTkLabel(
+                self.queue_scroll, text="Очередь пуста \u2014 добавьте задание выше",
+                text_color="gray55", font=FONT_LABEL,
+            ).pack(pady=30)
             return
-        for item in selected:
-            self.tree.delete(item)
-        self.status_var.set("Выбранные задания удалены")
+
+        for iid, spec in self.queue_data.items():
+            self._build_queue_row(iid, spec)
+
+    def _build_queue_row(self, iid, spec):
+        is_active = (iid == self.active_iid)
+        row = ctk.CTkFrame(
+            self.queue_scroll, corner_radius=10,
+            border_width=2,
+            border_color=("#4caf50" if is_active else "gray30"),
+        )
+        row.pack(fill="x", padx=4, pady=5)
+        self.row_frames[iid] = row
+
+        info = ctk.CTkFrame(row, fg_color="transparent")
+        info.pack(side="left", fill="both", expand=True, padx=14, pady=10)
+
+        title = ctk.CTkLabel(info, text=spec["product"], font=FONT_ROW_TITLE, anchor="w")
+        title.pack(fill="x")
+
+        agg_display = self._build_agg_display(spec["level"], spec["agg_names"])
+        amount = spec.get("_amount", "?")
+        sub_text = f"Линия: {spec['line']}   \u2022   {agg_display}   \u2022   Кол-во: {spec['quantity']} \u2192 Итого: {amount} КМ"
+        sub = ctk.CTkLabel(info, text=sub_text, font=FONT_ROW_SUB, text_color="gray55", anchor="w")
+        sub.pack(fill="x", pady=(2, 0))
+
+        for w in (row, info, title, sub):
+            w.bind("<Button-1>", lambda e, i=iid: self._select_row(i))
+
+        km_text = KM_TYPE_PRINTED if spec["use_printed_dm"] else KM_TYPE_OWN
+        badge_color = ("#5d4037") if spec["use_printed_dm"] else ("#2e7d32")
+        badge = ctk.CTkLabel(
+            row, text=km_text, font=FONT_SMALL, corner_radius=8,
+            fg_color=badge_color, text_color="white", width=130, height=26,
+        )
+        badge.pack(side="left", padx=(0, 10))
+
+        # Кнопки действий — с подписями, чтобы было однозначно понятно
+        # назначение каждой (иконки-эмодзи сами по себе не всегда читаются).
+        actions = ctk.CTkFrame(row, fg_color="transparent")
+        actions.pack(side="right", padx=10)
+        ctk.CTkButton(
+            actions, text="\u270F\uFE0F Изменить", width=112, height=32,
+            fg_color="gray30", hover_color="gray40",
+            command=lambda i=iid: self.edit_task(i),
+        ).pack(side="left", padx=3)
+        ctk.CTkButton(
+            actions, text="\U0001F4CB Копия", width=100, height=32,
+            fg_color="gray30", hover_color="gray40",
+            command=lambda i=iid: self.duplicate_task(i),
+        ).pack(side="left", padx=3)
+        ctk.CTkButton(
+            actions, text="\U0001F5D1\uFE0F Удалить", width=110, height=32,
+            fg_color="#7a2020", hover_color="#5d1a1a",
+            command=lambda i=iid: self.remove_task(i),
+        ).pack(side="left", padx=3)
+
+    def _select_row(self, iid):
+        self.active_iid = iid
+        spec = self.queue_data.get(iid)
+        for i, frame in self.row_frames.items():
+            active = (i == iid)
+            frame.configure(border_color=("#4caf50" if active else "gray30"))
+        if spec:
+            self.status_var.set(f"Выбрано: {spec['product'][:50]}")
+
+    # ======================================================================
+    # Очередь: действия
+    # ======================================================================
+    def add_to_queue(self):
+        spec = self._build_spec_from_form()
+        if spec is None:
+            return
+        iid = f"task_{self._next_id}"
+        self._next_id += 1
+        self.queue_data[iid] = spec
+        self._refresh_queue_view()
+        self.status_var.set(f"Добавлено: {spec['product'][:40]}...")
+
+    def remove_task(self, iid):
+        self.queue_data.pop(iid, None)
+        if self.active_iid == iid:
+            self.active_iid = None
+        self._refresh_queue_view()
+        self.status_var.set("Задание удалено из очереди")
 
     def clear_queue(self):
-        self.tree.delete(*self.tree.get_children())
-        self.status_var.set("Очередь очищена")
-
-    def show_context_menu(self, event):
-        item = self.tree.identify_row(event.y)
-        if item:
-            self.tree.selection_set(item)
-            menu = tk.Menu(self, tearoff=0)
-            menu.add_command(label="❌ Удалить", command=self.remove_from_queue)
-            menu.add_command(label="📋 Дублировать", command=self.duplicate_task)
-            menu.add_command(label="✏️ Изменить", command=self.edit_task)
-            menu.post(event.x_root, event.y_root)
-
-    def duplicate_task(self):
-        selected = self.tree.selection()
-        if selected:
-            vals = self.tree.item(selected[0], "values")
-            self.tree.insert("", "end", values=vals)
-            self.status_var.set("Задание дублировано")
-
-    #Редактирование задания
-    def edit_task(self):
-        selected = self.tree.selection()
-        if not selected:
-            messagebox.showinfo("Изменить", "Выберите задание для редактирования.")
+        if not self.queue_data:
             return
-        item = selected[0]
-        vals = self.tree.item(item, "values")
-        product, line, aggregation, quantity, km_type = vals
+        if messagebox.askyesno("Очистить очередь", "Удалить все задания из очереди?"):
+            self.queue_data.clear()
+            self.active_iid = None
+            self._refresh_queue_view()
+            self.status_var.set("Очередь очищена")
 
-        win = tk.Toplevel(self)
+    def duplicate_task(self, iid):
+        src = self.queue_data.get(iid)
+        if not src:
+            return
+        spec = dict(src)
+        spec["agg_names"] = dict(src["agg_names"])
+        new_iid = f"task_{self._next_id}"
+        self._next_id += 1
+        self.queue_data[new_iid] = spec
+        self._refresh_queue_view()
+        self.status_var.set("Задание дублировано")
+
+    # ======================================================================
+    # Редактирование задания (отдельное окно)
+    # ======================================================================
+    def edit_task(self, iid):
+        spec = self.queue_data.get(iid)
+        if not spec:
+            return
+
+        win = ctk.CTkToplevel(self)
         win.title("Редактирование задания")
-        win.geometry("550x300")
-        win.resizable(False, False)
-        win.grab_set()
+        self._setup_modal_dialog(win, 900, 620)
 
-        # Продукт
-        ttk.Label(win, text="Продукт:").grid(row=0, column=0, padx=10, pady=10, sticky="e")
-        prod_var = tk.StringVar(value=product)
-        prod_combo = ttk.Combobox(win, textvariable=prod_var, width=35, values=self.products)
-        prod_combo.grid(row=0, column=1, padx=10, pady=10, sticky="we")
-        prod_combo.bind('<KeyRelease>', lambda e: self._edit_filter_products(prod_combo, prod_var))
-        prod_combo.bind('<<ComboboxSelected>>', lambda e: self._edit_on_product_changed(prod_combo, prod_var, agg_var, agg_combo, subtype_var, subtype_combo, km_var, km_label, km_combo, win))
+        # Кнопки пакуем СНИЗУ и ПЕРВЫМИ — резервируем им место, чтобы они
+        # не могли "уехать" за пределы окна независимо от высоты контента.
+        btns = ctk.CTkFrame(win, fg_color="transparent")
+        btns.pack(side="bottom", pady=18)
 
-        # Линия
-        ttk.Label(win, text="Линия:").grid(row=1, column=0, padx=10, pady=10, sticky="e")
-        line_var = tk.StringVar(value=line)
-        line_combo = ttk.Combobox(win, textvariable=line_var, width=35, values=self.lines)
-        line_combo.grid(row=1, column=1, padx=10, pady=10, sticky="we")
-        line_combo.bind('<KeyRelease>', lambda e: self._edit_filter_lines(line_combo, line_var))
+        content = ctk.CTkFrame(win, fg_color="transparent")
+        content.pack(side="top", fill="both", expand=True)
 
-        # Агрегация и подтип
-        ttk.Label(win, text="Агрегация:").grid(row=2, column=0, padx=10, pady=10, sticky="e")
-        agg_var = tk.StringVar(value=aggregation)
-        agg_combo = ttk.Combobox(win, textvariable=agg_var, width=25, state="readonly")
-        agg_combo.grid(row=2, column=1, padx=10, pady=10, sticky="w")
-        subtype_var = tk.StringVar()
-        subtype_combo = ttk.Combobox(win, textvariable=subtype_var, values=[], state="readonly", width=10)
-        subtype_combo.grid(row=2, column=2, padx=(0,10), pady=10, sticky="w")
-        subtype_combo.grid_remove()
+        state = {"gtin": None, "agg_widgets": []}
 
-        if "(" in aggregation and ")" in aggregation:
-            main_agg, sub = aggregation.split("(", 1)
-            main_agg = main_agg.strip()
-            sub = sub.rstrip(")").strip()
-            agg_var.set(main_agg)
-            subtype_var.set(sub)
+        ctk.CTkLabel(content, text="Продукт", font=FONT_LABEL).pack(anchor="w", padx=24, pady=(18, 2))
+        prod_field = CTkAutocompleteEntry(content, values=self.products, width=840,
+                                           on_select=lambda v: refresh_levels())
+        prod_field.pack(padx=24, fill="x")
+        prod_field.set(spec["product"])
 
-        agg_combo.bind('<<ComboboxSelected>>',
-                       lambda e: self._edit_on_agg_changed(agg_var, subtype_var, subtype_combo, prod_var.get()))
+        ctk.CTkLabel(content, text="Линия", font=FONT_LABEL).pack(anchor="w", padx=24, pady=(14, 2))
+        line_field = CTkAutocompleteEntry(content, values=self.lines, width=840, on_select=lambda v: None)
+        line_field.pack(padx=24, fill="x")
+        line_field.set(spec["line"])
 
-        # Тип КМ
-        km_label = ttk.Label(win, text="Тип КМ:")
-        km_label.grid(row=3, column=0, padx=10, pady=10, sticky="e")
-        km_var = tk.StringVar(value=km_type)
-        km_combo = ttk.Combobox(win, textvariable=km_var, values=["Собственные КМ", "Типографские КМ"], state="readonly", width=20)
-        km_combo.grid(row=3, column=1, padx=10, pady=10, sticky="w")
+        row2 = ctk.CTkFrame(content, fg_color="transparent")
+        row2.pack(fill="x", padx=24, pady=(16, 4))
 
-        # Количество
-        ttk.Label(win, text="Количество:").grid(row=4, column=0, padx=10, pady=10, sticky="e")
-        qty_var = tk.StringVar(value=str(quantity))
-        qty_spin = ttk.Spinbox(win, from_=1, to=9999, textvariable=qty_var, width=8)
-        qty_spin.grid(row=4, column=1, padx=10, pady=10, sticky="w")
+        level_box = ctk.CTkFrame(row2, fg_color="transparent")
+        level_box.pack(side="left", padx=(0, 24))
+        ctk.CTkLabel(level_box, text="Уровень агрегации", font=FONT_LABEL).pack(anchor="w")
+        level_var = ctk.StringVar(value=NO_AGGREGATION)
+        level_menu = ctk.CTkOptionMenu(level_box, values=[NO_AGGREGATION], variable=level_var,
+                                        command=lambda v: on_level_changed(), width=170)
+        level_menu.pack(anchor="w", pady=(4, 0))
 
-        # Инициализация агрегаций и видимости подтипа
-        self._edit_populate_aggregations(prod_var.get(), agg_var, agg_combo, subtype_var, subtype_combo)
-        ptype = self.product_types.get(prod_var.get(), "normal")
-        if ptype == "normal":
-            km_label.grid()
-            km_combo.grid()
-        else:
-            km_label.grid_remove()
-            km_combo.grid_remove()
+        qty_box = ctk.CTkFrame(row2, fg_color="transparent")
+        qty_box.pack(side="left", padx=(0, 24))
+        ctk.CTkLabel(qty_box, text="Количество", font=FONT_LABEL).pack(anchor="w")
+        qty_var = ctk.StringVar(value=str(spec["quantity"]))
+        ctk.CTkEntry(qty_box, textvariable=qty_var, width=90, justify="center").pack(anchor="w", pady=(4, 0))
 
-        # Кнопки
-        btn_frame_edit = ttk.Frame(win)
-        btn_frame_edit.grid(row=5, column=0, columnspan=3, pady=20)
-        ttk.Button(btn_frame_edit, text="💾 Сохранить", command=lambda: self._edit_save(
-            item, prod_var, line_var, agg_var, subtype_var, qty_var, km_var, win
-        )).pack(side="left", padx=10)
-        ttk.Button(btn_frame_edit, text="Отмена", command=win.destroy).pack(side="left", padx=10)
+        km_box = ctk.CTkFrame(row2, fg_color="transparent")
+        km_box.pack(side="left")
+        ctk.CTkLabel(km_box, text="Тип КМ", font=FONT_LABEL).pack(anchor="w")
+        km_var = ctk.BooleanVar(value=spec["use_printed_dm"])
+        km_label_var = ctk.StringVar(value=KM_TYPE_PRINTED if spec["use_printed_dm"] else KM_TYPE_OWN)
+        km_row = ctk.CTkFrame(km_box, fg_color="transparent")
+        km_row.pack(anchor="w", pady=(6, 0))
 
-    def _edit_filter_products(self, combo, var):
-        typed = var.get().lower()
-        if typed == '':
-            combo['values'] = self.products
-        else:
-            filtered = [p for p in self.products if typed in p.lower()]
-            combo['values'] = filtered
-        combo.tk.call('ttk::combobox::Post', combo)
+        def on_km_toggle():
+            km_label_var.set(KM_TYPE_PRINTED if km_var.get() else KM_TYPE_OWN)
 
-    def _edit_filter_lines(self, combo, var):
-        typed = var.get().lower()
-        if typed == '':
-            combo['values'] = self.lines
-        else:
-            filtered = [l for l in self.lines if typed in l.lower()]
-            combo['values'] = filtered
-        combo.tk.call('ttk::combobox::Post', combo)
+        ctk.CTkSwitch(km_row, text="", variable=km_var, command=on_km_toggle, width=40).pack(side="left")
+        ctk.CTkLabel(km_row, textvariable=km_label_var, font=FONT_LABEL).pack(side="left", padx=(8, 0))
 
-    def _edit_on_product_changed(self, prod_combo, prod_var, agg_var, agg_combo, subtype_var, subtype_combo, km_var, km_label, km_combo, win):
-        product = prod_var.get().strip()
-        self._edit_populate_aggregations(product, agg_var, agg_combo, subtype_var, subtype_combo)
-        ptype = self.product_types.get(product, "normal")
-        if ptype == "normal":
-            km_label.grid()
-            km_combo.grid()
-        else:
-            km_label.grid_remove()
-            km_combo.grid_remove()
+        agg_frame = ctk.CTkFrame(content, fg_color="transparent")
+        agg_frame.pack(fill="x", padx=24, pady=(14, 4))
 
-    def _edit_populate_aggregations(self, product, agg_var, agg_combo, subtype_var, subtype_combo):
-        agg_values = self._get_aggregation_values(product)
-        agg_combo['values'] = agg_values
-        current_agg = agg_var.get().split("(")[0].strip()
-        if current_agg not in [v.split("(")[0].strip() for v in agg_values]:
-            agg_var.set("КМ")
-        subtype_var.set("")
-        subtype_combo.grid_remove()
-        self._edit_on_agg_changed(agg_var, subtype_var, subtype_combo, product)
-
-    def _edit_on_agg_changed(self, agg_var, subtype_var, subtype_combo, product):
-        agg_display = agg_var.get()
-        if agg_display == "0 уровень" and product in self.product_aggregations:
-            agg_data = self.product_aggregations[product].get("0", {})
-            variants = agg_data.get("variants", {})
-            if variants:
-                subtype_combo['values'] = list(variants.keys())
-                if not subtype_var.get() or subtype_var.get() not in variants:
-                    subtype_var.set(list(variants.keys())[0])
-                subtype_combo.grid()
+        def rebuild_agg_widgets(level, preset_names=None):
+            for w in agg_frame.winfo_children():
+                w.destroy()
+            state["agg_widgets"] = []
+            if level is None:
                 return
-        subtype_combo.grid_remove()
-        subtype_var.set("")
+            preset_names = preset_names or {}
+            for lv in range(0, level + 1):
+                box = ctk.CTkFrame(agg_frame, fg_color="transparent")
+                box.pack(side="left", padx=(0, 18))
+                ctk.CTkLabel(box, text=f"Агрегат {lv} ур.", font=FONT_LABEL).pack(anchor="w")
+                names = []
+                if state["gtin"]:
+                    try:
+                        names = db.fetch_aggregate_names(state["gtin"], lv)
+                    except Exception as e:
+                        messagebox.showerror("Ошибка БД", str(e), parent=win)
+                preset = preset_names.get(lv)
+                default_val = preset if (preset and preset in names) else (names[0] if names else "")
+                var = ctk.StringVar(value=default_val)
+                menu = ctk.CTkOptionMenu(box, values=(names if names else ["\u2014"]), variable=var, width=180)
+                menu.pack(anchor="w", pady=(4, 0))
+                state["agg_widgets"].append((lv, var))
 
-    def _edit_save(self, item, prod_var, line_var, agg_var, subtype_var, qty_var, km_var, win):
-        product = prod_var.get().strip()
-        line = line_var.get().strip()
-        if not product or not line:
-            messagebox.showerror("Ошибка", "Продукт и линия обязательны.", parent=win)
-            return
-        try:
-            qty = int(qty_var.get())
-            if qty < 1:
-                raise ValueError
-        except ValueError:
-            messagebox.showerror("Ошибка", "Количество должно быть целым положительным числом.", parent=win)
-            return
-        agg = agg_var.get().strip()
-        sub = subtype_var.get().strip()
-        display_agg = f"{agg} ({sub})" if sub else agg
-        km = km_var.get()
-        self.tree.item(item, values=(product, line, display_agg, qty, km))
-        self.status_var.set("Задание обновлено")
-        win.destroy()
+        def refresh_levels(preset_level=None, preset_names=None):
+            product = prod_field.get().strip()
+            state["gtin"] = None
+            levels = []
+            if product:
+                try:
+                    state["gtin"] = db.fetch_gtin(product)
+                    if state["gtin"]:
+                        levels = db.fetch_aggregation_levels(state["gtin"])
+                except Exception as e:
+                    messagebox.showerror("Ошибка БД", str(e), parent=win)
+            values = [NO_AGGREGATION] + [f"{lv} уровень" for lv in levels]
+            level_menu.configure(values=values)
+            if preset_level is not None and f"{preset_level} уровень" in values:
+                level_var.set(f"{preset_level} уровень")
+                rebuild_agg_widgets(preset_level, preset_names)
+            else:
+                level_var.set(NO_AGGREGATION)
+                rebuild_agg_widgets(None)
 
-    #Сохранение/загрузка очереди
+        def on_level_changed():
+            val = level_var.get()
+            level = None if (not val or val == NO_AGGREGATION) else int(val.split(" ")[0])
+            rebuild_agg_widgets(level)
+
+        refresh_levels(preset_level=spec["level"], preset_names=spec["agg_names"])
+
+        def do_save():
+            product_typed = prod_field.get().strip()
+            line_typed = line_field.get().strip()
+            if not product_typed or not line_typed:
+                messagebox.showerror("Ошибка", "Продукт и линия обязательны.", parent=win)
+                return
+            product = self._resolve_existing(product_typed, self.products)
+            if product is None:
+                messagebox.showerror("Ошибка", f"Продукт «{product_typed}» не найден в справочнике.", parent=win)
+                return
+            line = self._resolve_existing(line_typed, self.lines)
+            if line is None:
+                messagebox.showerror("Ошибка", f"Линия «{line_typed}» не найдена в справочнике.", parent=win)
+                return
+            try:
+                qty = int(qty_var.get())
+                if qty < 1:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Ошибка", "Количество должно быть целым положительным числом.", parent=win)
+                return
+
+            val = level_var.get()
+            level = None if (not val or val == NO_AGGREGATION) else int(val.split(" ")[0])
+            agg_names = {}
+            if level is not None:
+                for lv, var in state["agg_widgets"]:
+                    name = var.get().strip()
+                    if not name:
+                        messagebox.showerror("Ошибка", f"Выберите агрегат уровня {lv}", parent=win)
+                        return
+                    agg_names[lv] = name
+
+            new_spec = {
+                "product": product,
+                "line": line,
+                "level": level,
+                "agg_names": agg_names,
+                "quantity": qty,
+                "use_printed_dm": bool(km_var.get()),
+            }
+            new_spec["_amount"] = self._compute_amount_for_spec(new_spec)
+            self.queue_data[iid] = new_spec
+            self._refresh_queue_view()
+            self.status_var.set("Задание обновлено")
+            win.destroy()
+
+        ctk.CTkButton(btns, text="\U0001F4BE Сохранить", command=do_save, width=150, height=38).pack(side="left", padx=8)
+        ctk.CTkButton(btns, text="Отмена", command=win.destroy, width=120, height=38,
+                      fg_color="gray40", hover_color="gray30").pack(side="left", padx=8)
+
+    # ======================================================================
+    # Сохранение / загрузка очереди на диск (JSON)
+    # ======================================================================
+    def _spec_to_json(self, spec):
+        return {
+            "product": spec["product"],
+            "line": spec["line"],
+            "level": spec["level"],
+            "agg_names": {str(k): v for k, v in spec["agg_names"].items()},
+            "quantity": spec["quantity"],
+            "use_printed_dm": spec["use_printed_dm"],
+        }
+
+    @staticmethod
+    def _spec_from_json(data):
+        level = data.get("level")
+        agg_names_raw = data.get("agg_names", {}) or {}
+        agg_names = {int(k): v for k, v in agg_names_raw.items()}
+        return {
+            "product": data.get("product", ""),
+            "line": data.get("line", ""),
+            "level": level,
+            "agg_names": agg_names,
+            "quantity": int(data.get("quantity", 1)),
+            "use_printed_dm": bool(data.get("use_printed_dm", False)),
+        }
+
     def save_queue(self):
-        items = []
-        for child in self.tree.get_children():
-            vals = self.tree.item(child, "values")
-            items.append({
-                "product": vals[0],
-                "line": vals[1],
-                "aggregation": vals[2],
-                "quantity": vals[3],
-                "km_type": vals[4] if len(vals) > 4 else "Собственные КМ"
-            })
+        items = [self._spec_to_json(s) for s in self.queue_data.values()]
         with open(QUEUE_FILE, "w", encoding="utf-8") as f:
             json.dump(items, f, ensure_ascii=False, indent=2)
         self.status_var.set(f"Очередь сохранена ({len(items)} заданий)")
+
+    def _populate_queue_from_specs(self, specs, clear_first):
+        if clear_first:
+            self.queue_data.clear()
+            self.active_iid = None
+        for data in specs:
+            spec = self._spec_from_json(data)
+            spec["_amount"] = self._compute_amount_for_spec(spec)
+            iid = f"task_{self._next_id}"
+            self._next_id += 1
+            self.queue_data[iid] = spec
+        self._refresh_queue_view()
 
     def load_queue(self):
         if not os.path.exists(QUEUE_FILE):
             return
         with open(QUEUE_FILE, "r", encoding="utf-8") as f:
             items = json.load(f)
-        self.tree.delete(*self.tree.get_children())
-        for item in items:
-            km_type = item.get("km_type", "Собственные КМ")
-            self.tree.insert("", "end", values=(
-                item["product"],
-                item["line"],
-                item.get("aggregation", "КМ"),
-                item["quantity"],
-                km_type
-            ))
+        self._populate_queue_from_specs(items, clear_first=True)
         self.status_var.set(f"Загружено {len(items)} заданий из очереди")
 
     def auto_load_queue(self):
         if os.path.exists(QUEUE_FILE):
             self.load_queue()
 
-    #Экспорт / Импорт очереди
+    # ======================================================================
+    # Экспорт / импорт очереди
+    # ======================================================================
     def export_queue(self):
-        tasks = self.tree.get_children()
-        if not tasks:
+        if not self.queue_data:
             messagebox.showinfo("Экспорт", "Очередь пуста, нечего экспортировать.")
             return
         filepath = filedialog.asksaveasfilename(
@@ -624,16 +1032,7 @@ class KMTaskerApp(tk.Tk):
         )
         if not filepath:
             return
-        items = []
-        for child in tasks:
-            vals = self.tree.item(child, "values")
-            items.append({
-                "product": vals[0],
-                "line": vals[1],
-                "aggregation": vals[2],
-                "quantity": vals[3],
-                "km_type": vals[4] if len(vals) > 4 else "Собственные КМ"
-            })
+        items = [self._spec_to_json(s) for s in self.queue_data.values()]
         try:
             with open(filepath, "w", encoding="utf-8") as f:
                 json.dump(items, f, ensure_ascii=False, indent=2)
@@ -660,7 +1059,7 @@ class KMTaskerApp(tk.Tk):
             messagebox.showerror("Ошибка", "Файл должен содержать список заданий.")
             return
 
-        if self.tree.get_children():
+        if self.queue_data:
             replace = messagebox.askyesno(
                 "Импорт очереди",
                 "Заменить текущую очередь заданиями из файла?\n\n"
@@ -670,185 +1069,93 @@ class KMTaskerApp(tk.Tk):
         else:
             replace = True
 
-        if replace:
-            self.tree.delete(*self.tree.get_children())
+        self._populate_queue_from_specs(items, clear_first=replace)
 
-        for item in items:
-            product = item.get("product", "")
-            line = item.get("line", "")
-            aggregation = item.get("aggregation", "КМ")
-            quantity = item.get("quantity", "1")
-            km_type = item.get("km_type", "Собственные КМ")
-            self.tree.insert("", "end", values=(product, line, aggregation, str(quantity), km_type))
-
-        action = "заменена" if replace else "добавлена"
+        action = "заменена" if replace else "дополнена"
         self.status_var.set(f"Очередь {action} из {os.path.basename(filepath)}")
-        messagebox.showinfo("Импорт", f"Задания из файла {os.path.basename(filepath)} успешно {action}.")
+        messagebox.showinfo("Импорт", f"Задания из файла {os.path.basename(filepath)} успешно загружены.")
 
-    #Парсинг агрегации (для запуска)
-    def _parse_aggregation(self, product, agg_display):
-        if agg_display == "КМ":
-            return None, 0, False, None
-        level_display = agg_display.split(" (")[0]
-        level_key = LEVEL_MAP.get(level_display)
-        if not level_key or product not in self.product_aggregations:
-            return None, 0, False, None
-        agg_info = self.product_aggregations[product].get(level_key)
-        if not agg_info or isinstance(agg_info, str):
-            return None, 0, False, None
-        button_title = agg_info.get("button_title")
-        if not button_title:
-            return None, 0, False, None
-        unit_search_text = agg_info.get("unit_search_text")
-        subtype_steps = 0
-        subtype_enter = False
-        variants = agg_info.get("variants")
-        if variants and "(" in agg_display:
-            subtype_name = agg_display.split("(")[1].rstrip(")")
-            variant = variants.get(subtype_name)
-            if variant:
-                subtype_steps = variant.get("steps", 0)
-                subtype_enter = variant.get("enter", False)
-                unit_search_text = variant.get("unit_search_text", unit_search_text)
-        return button_title, subtype_steps, subtype_enter, unit_search_text
+    # ======================================================================
+    # Запуск заданий
+    # ======================================================================
+    def start_single_task(self):
+        if self.active_iid and self.active_iid in self.queue_data:
+            spec = self.queue_data[self.active_iid]
+        else:
+            spec = self._build_spec_from_form()
+            if spec is None:
+                return
 
-    #Запуск
-    def _start_task_common(self, product, line, agg_display, quantity):
-        is_set = self.product_types.get(product, "normal") == "set"
-        button_title, steps, enter, unit_search = self._parse_aggregation(product, agg_display)
-        km_type = self.km_type_var.get()
-        return button_title, steps, enter, unit_search, is_set, km_type
-
-    def _run_one_task(self, product, line, agg_display, quantity, km_type):
-        """Общая логика запуска одного задания: валидация, запуск потока."""
-        path = self.path_var.get().strip()
-        if not path or not os.path.isfile(path):
-            messagebox.showerror("Ошибка", "Укажите правильный путь к DMC Manager.exe")
-            return
-        try:
-            quantity = int(quantity)
-            if quantity < 1:
-                raise ValueError
-        except ValueError:
-            messagebox.showerror("Ошибка", "Некорректное количество")
-            return
-        if not product or not line:
-            messagebox.showerror("Ошибка", "Выберите продукт и линию")
-            return
-
-        btn_title, steps, enter, unit_search, is_set, km_type_parsed = self._start_task_common(
-            product, line, agg_display, quantity
-        )
-        close_app = self.close_app_var.get()
-        self.save_config()
         self.status_var.set("Запуск одиночного задания...")
         self.set_buttons_state("disabled")
-        threading.Thread(
-            target=self.run_single_thread,
-            args=(path, product, line, quantity, btn_title, steps, enter, unit_search, is_set, km_type, close_app),
-            daemon=True
-        ).start()
+        threading.Thread(target=self.run_single_thread, args=(spec,), daemon=True).start()
 
-    def start_single_task(self):
-        selected = self.tree.selection()
-        if selected:
-            item = selected[0]
-            vals = self.tree.item(item, "values")
-            product, line, agg_display, quantity, km_type = vals[0], vals[1], vals[2], int(vals[3]), vals[4] if len(
-                vals) > 4 else "Собственные КМ"
-            self._run_one_task(product, line, agg_display, quantity, km_type)
-        else:
-            product = self.product_var.get().strip()
-            line = self.line_var.get().strip()
-            agg_display = self.aggregation_var.get().strip()
-            if self.subtype_combo.winfo_ismapped():
-                subtype = self.subtype_var.get().strip()
-                agg_display = f"{agg_display} ({subtype})" if subtype else agg_display
-            quantity = self.quantity_var.get()
-            km_type = self.km_type_var.get()
-            self._run_one_task(product, line, agg_display, quantity, km_type)
-
-    def run_single_thread(self, path, product, line, quantity, btn_title, steps, enter, unit_search, is_set, km_type, close_app):
+    def run_single_thread(self, spec):
         try:
-            bot = DMCManagerBot(path)
-            bot.start()
-            bot.create_task(product, line, quantity,
-                            aggregation_button_title=btn_title,
-                            subtype_steps=steps,
-                            subtype_enter=enter,
-                            unit_search_text_override=unit_search,
-                            is_set=is_set,
-                            km_type=km_type)
-            if close_app:
-                bot.stop()
+            executor = TaskExecutor()
+            executor.start()
+            try:
+                executor.create_task(
+                    spec["product"], spec["line"], spec["level"],
+                    spec["agg_names"], spec["quantity"], spec["use_printed_dm"],
+                )
+            finally:
+                executor.stop()
             self.after(0, self.on_success)
         except Exception as e:
             self.after(0, self.on_error, str(e))
 
     def start_queue(self):
-        path = self.path_var.get().strip()
-        if not path or not os.path.isfile(path):
-            messagebox.showerror("Ошибка", "Укажите правильный путь к DMC Manager.exe")
-            return
-        tasks = self.tree.get_children()
-        if not tasks:
+        if not self.queue_data:
             messagebox.showerror("Ошибка", "Очередь пуста")
             return
 
-        self.task_list = []
-        for item in tasks:
-            vals = self.tree.item(item, "values")
-            product, line, agg_display, qty = vals[0], vals[1], vals[2], int(vals[3])
-            km_type = vals[4] if len(vals) > 4 else "Собственные КМ"
-            btn_title, steps, enter, unit_search, is_set, _ = self._start_task_common(product, line, agg_display, qty)
-            self.task_list.append((product, line, qty, btn_title, steps, enter, unit_search, is_set, km_type))
-
-        close_app = self.close_app_var.get()
-        self.save_config()
+        self.task_list = list(self.queue_data.values())
         self.status_var.set(f"Запуск очереди ({len(self.task_list)} заданий)...")
         self.set_buttons_state("disabled")
-        self.progress["maximum"] = len(self.task_list)
-        self.progress["value"] = 0
-        self.task_status.config(text="")
-        threading.Thread(target=self.run_queue_thread, args=(path, close_app), daemon=True).start()
+        self.progress.set(0)
+        self.task_status.configure(text="")
+        threading.Thread(target=self.run_queue_thread, daemon=True).start()
 
-    def run_queue_thread(self, path, close_app):
+    def run_queue_thread(self):
         try:
-            bot = DMCManagerBot(path)
-            bot.start()
-            for idx, (prod, line, qty, btn_title, steps, enter, unit_search, is_set, km_type) in enumerate(self.task_list, 1):
-                msg = f"Выполняется {idx}/{len(self.task_list)}: {prod[:50]}"
-                self.after(0, self.task_status.configure, {"text": msg})
-                bot.create_task(prod, line, qty,
-                                aggregation_button_title=btn_title,
-                                subtype_steps=steps,
-                                subtype_enter=enter,
-                                unit_search_text_override=unit_search,
-                                is_set=is_set,
-                                km_type=km_type)
-                self.after(0, self.progress.step)
-            if close_app:
-                bot.stop()
+            executor = TaskExecutor()
+            executor.start()
+            total = len(self.task_list)
+            try:
+                for idx, spec in enumerate(self.task_list, 1):
+                    msg = f"Выполняется {idx}/{total}: {spec['product'][:50]}"
+                    self.after(0, lambda m=msg: self.task_status.configure(text=m))
+                    executor.create_task(
+                        spec["product"], spec["line"], spec["level"],
+                        spec["agg_names"], spec["quantity"], spec["use_printed_dm"],
+                    )
+                    self.after(0, lambda i=idx: self.progress.set(i / total))
+            finally:
+                executor.stop()
             self.after(0, self.on_success)
         except Exception as e:
             self.after(0, self.on_error, str(e))
 
     def on_success(self):
         self.status_var.set("Все задания выполнены успешно!")
-        self.task_status.config(text="")
+        self.task_status.configure(text="")
         self.set_buttons_state("normal")
-        messagebox.showinfo("Готово", "Задания созданы в DMC Manager")
+        messagebox.showinfo("Готово", "Задания созданы в базе данных")
 
     def on_error(self, error_msg):
         self.status_var.set("Ошибка")
-        self.task_status.config(text="")
+        self.task_status.configure(text="")
         self.set_buttons_state("normal")
         messagebox.showerror("Ошибка", f"Не удалось выполнить:\n{error_msg}")
 
     def set_buttons_state(self, state):
-        self.run_single_btn.config(state=state)
-        self.run_queue_btn.config(state=state)
+        self.run_single_btn.configure(state=state)
+        self.run_queue_btn.configure(state=state)
 
+    # ======================================================================
+    # Логи
+    # ======================================================================
     def open_logs(self):
         log_dir = str(LOG_DIR)
         if not os.path.exists(log_dir):
@@ -867,11 +1174,11 @@ class KMTaskerApp(tk.Tk):
                 messagebox.showerror("Ошибка", f"Не удалось очистить лог: {e}")
 
     def on_close(self):
-        if self.tree.get_children():
+        if self.queue_data:
             if messagebox.askyesno("Выход", "В очереди есть задания. Сохранить перед выходом?"):
                 self.save_queue()
-        self.save_config()
         self.destroy()
+
 
 if __name__ == "__main__":
     app = KMTaskerApp()

@@ -20,3 +20,4 @@ drivers/
 config.ini
 KMTasker.spec
 build
+logs

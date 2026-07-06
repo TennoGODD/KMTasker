@@ -1,249 +1,182 @@
+# src/automation.py
+"""
+Создание заданий в системе.
+
+Раньше этот модуль управлял окном DMC Manager через pywinauto/pyautogui.
+Теперь задание создаётся напрямую в базе данных набором SQL-запросов,
+эквивалентных следующей логике:
+
+  1) находим gtin продукта и id линии по их названиям;
+  2) если агрегация не выбрана — amount = введённое количество;
+     если агрегация выбрана — по цепочке уровней 0..level умножаем
+     размеры агрегатов и получаем итоговое количество КМ (amount),
+     а также список id агрегатов (для tasks_dimensions) и список
+     "физических" unit_id на каждом уровне (для таблицы aggregates);
+  3) всё это вставляется одной транзакцией: tasks -> tasks_dimensions
+     -> aggregates.
+"""
+
 import time
-import re
-from pathlib import Path
-import subprocess
-import pyautogui
-from pywinauto import Desktop
-from pywinauto.findwindows import find_windows
-from pywinauto.timings import Timings
+import random
+import string
+from datetime import datetime
 
-Timings.window_find_timeout = 30
+from psycopg2.extras import execute_values
 
-LOG_DIR = Path(__file__).resolve().parent.parent / "logs"
-LOG_DIR.mkdir(exist_ok=True)
+import db
+from paths import LOG_DIR
+
 LOG_FILE = str(LOG_DIR / "kmtasker_log.txt")
+
 
 def log(message):
     with open(LOG_FILE, "a", encoding="utf-8") as f:
         f.write(f"{time.strftime('%H:%M:%S')} - {message}\n")
 
-class DMCManagerBot:
-    def __init__(self, dmc_manager_path):
-        self.dmc_manager_path = dmc_manager_path
-        self.main_window = None
-        self.target_re = ".*Задания на производство.*"
+
+class AggregationError(Exception):
+    """Ошибка при расчёте структуры агрегации (не найден агрегат и т.п.)."""
+    pass
+
+
+def generate_unit_id(gtin: str) -> str:
+    """Генерирует уникальный unit_id в формате '010' + 14 цифр gtin +
+    ддммгг + 8 случайных букв/цифр."""
+    date_part = datetime.now().strftime("%d%m%y")
+    random_part = "".join(random.choices(string.ascii_uppercase + string.digits, k=8))
+    gtin_digits = gtin[-14:] if len(gtin) >= 14 else gtin.zfill(14)
+    return f"010{gtin_digits}{date_part}{random_part}"
+
+
+def calculate_structure(gtin, level, agg_names, quantity, conn=None):
+    """
+    Рассчитывает итоговую структуру задания.
+
+    Параметры:
+      gtin       — gtin продукта
+      level      — выбранный пользователем верхний уровень агрегации
+                   (int) или None ("без агрегации")
+      agg_names  — {уровень(int): название агрегата}, должны быть
+                   заполнены для всех уровней от 0 до level включительно
+      quantity   — количество единиц ВЕРХНЕГО (выбранного) уровня;
+                   если level is None — это количество КМ напрямую
+
+    Возвращает (amount, dims, aggregate_rows):
+      amount          — итоговое количество КМ (int)
+      dims            — список aggr_id для tasks_dimensions, для уровней
+                        0..level по возрастанию
+      aggregate_rows  — список кортежей (unit_id, level, parent_id, status)
+                        для вставки в таблицу aggregates
+    """
+    if level is None:
+        return quantity, [], []
+
+    sizes = {}
+    ids = {}
+    for lv in range(0, level + 1):
+        name = agg_names.get(lv)
+        if not name:
+            raise AggregationError(f"Не выбран агрегат для уровня {lv}")
+        agg_id, size = db.fetch_aggregate_id_size(gtin, lv, name, conn=conn)
+        if agg_id is None:
+            raise AggregationError(f"Агрегат '{name}' (уровень {lv}) не найден в базе данных")
+        sizes[lv] = size
+        ids[lv] = agg_id
+
+    # Количество штук на каждом уровне: сверху вниз, каждый следующий
+    # (более низкий) уровень получается умножением на размер уровня выше.
+    counts = {level: quantity}
+    for lv in range(level - 1, -1, -1):
+        counts[lv] = counts[lv + 1] * sizes[lv + 1]
+
+    amount = counts[0] * sizes[0]
+    dims = [ids[lv] for lv in range(0, level + 1)]
+
+    aggregate_rows = []
+    for lv in range(level, -1, -1):
+        for _ in range(counts[lv]):
+            aggregate_rows.append((generate_unit_id(gtin), lv, None, 10))
+
+    return amount, dims, aggregate_rows
+
+
+class TaskExecutor:
+    """Заменяет собой прежнего DMCManagerBot. Вместо управления окном
+    приложения открывает соединение с БД и создаёт задания SQL-запросами."""
+
+    def __init__(self):
+        self.conn = None
 
     def start(self):
-        log("Запуск бота DMC Manager")
-        try:
-            found = find_windows(title_re=self.target_re, backend="uia", visible_only=True)
-            if found:
-                hwnd = found[0]
-                self.main_window = Desktop(backend="uia").window(handle=hwnd)
-                self.main_window.wait("visible", timeout=10)
-                log(f"Подключились к существующему окну: '{self.main_window.window_text()}'")
-        except Exception as e:
-            log(f"Ошибка при поиске окна: {e}")
+        log("Подключение к базе данных...")
+        self.conn = db.get_connection()
+        log("Подключение к базе данных установлено")
 
-        if not self.main_window:
-            log("Окно не найдено, запускаем DMC Manager...")
-            try:
-                subprocess.Popen(self.dmc_manager_path, shell=False)
-                log("DMC Manager запущен")
-            except Exception as e:
-                log(f"Ошибка запуска: {e}")
-                raise RuntimeError(f"Не удалось запустить DMC Manager: {e}")
+    def create_task(self, product_name, line_name, level, agg_names, quantity, use_printed_dm):
+        log(
+            f"Создание задания: продукт='{product_name}', линия='{line_name}', "
+            f"уровень={level}, агрегаты={agg_names}, кол-во={quantity}, "
+            f"типографские_КМ={use_printed_dm}"
+        )
+        if self.conn is None:
+            raise RuntimeError("Нет подключения к базе данных. Сначала вызовите start().")
 
-            start = time.time()
-            timeout = 60
-            while time.time() - start < timeout:
-                try:
-                    found = find_windows(title_re=self.target_re, backend="uia", visible_only=True)
-                    if found:
-                        hwnd = found[0]
-                        self.main_window = Desktop(backend="uia").window(handle=hwnd)
-                        self.main_window.wait("visible", timeout=10)
-                        log(f"Окно найдено: '{self.main_window.window_text()}'")
-                        break
-                except:
-                    pass
-                time.sleep(0.7)
+        gtin = db.fetch_gtin(product_name, conn=self.conn)
+        if not gtin:
+            raise RuntimeError(f"Продукт '{product_name}' не найден в базе данных (нет gtin)")
 
-            if not self.main_window:
-                raise RuntimeError("Главное окно не обнаружено (поиск по 'Задания на производство')")
+        line_id = db.fetch_line_id(line_name, conn=self.conn)
+        if line_id is None:
+            raise RuntimeError(f"Линия '{line_name}' не найдена в базе данных")
+
+        amount, dims, aggregate_rows = calculate_structure(
+            gtin, level, agg_names, quantity, conn=self.conn
+        )
+        log(f"Рассчитано: amount={amount}, tasks_dimensions={dims}, строк в aggregates={len(aggregate_rows)}")
 
         try:
-            self.main_window.maximize()
-            log("Окно максимизировано")
-        except Exception as e:
-            log(f"Ошибка максимизации: {e}")
-        time.sleep(0.7)
-
-    def _extract_unit_prefix(self, button_title):
-        return re.sub(r'\s*\[\d+\]$', '', button_title).strip()
-
-    def _click_subtype_arrow(self, agg_btn):
-        rect = agg_btn.rectangle()
-        win_rect = self.main_window.rectangle()
-
-        screen_x = win_rect.left + rect.right - 15
-        screen_y = win_rect.top + rect.top - 15 + int(rect.height() / 2)
-        log(f"Абсолютные координаты клика: ({screen_x}, {screen_y})")
-        pyautogui.click(screen_x, screen_y)
-        time.sleep(0.4)
-
-    def create_task(self, product_name, line_name, quantity,
-                    aggregation_button_title=None, subtype_steps=0, subtype_enter=False,
-                    unit_search_text_override=None, is_set=False,
-                    km_type="Собственные КМ"):
-        log(f"Создание задания: продукт={product_name}, линия={line_name}, кол-во={quantity}, "
-            f"агрегация={aggregation_button_title}, subtype_steps={subtype_steps}, набор={is_set}, "
-            f"тип_КМ={km_type}")
-
-        add_btn = self.main_window.child_window(title="Добавить задание", control_type="Button")
-        add_btn.wait("enabled", timeout=15)
-        add_btn.click()
-        log("Клик 'Добавить задание'")
-        time.sleep(0.7)
-
-        # NEW: Выбор "Честный Знак" сразу после создания задания
-        cz_radio = self.main_window.child_window(
-            title="Честный Знак",
-            control_type="RadioButton"
-        )
-        cz_radio.wait("visible", timeout=10)
-        cz_radio.click()
-        log("Выбран 'Честный Знак'")
-        time.sleep(0.3)
-
-        # Ввод продукта
-        combo = self.main_window.child_window(
-            auto_id="QApplication.MainWindow.centralwidget.Form.frmTasks.scrollArea.qt_scrollarea_viewport.sca.Form.main_frame.edit_frame.edit_task_main_frame.cbxProduct",
-            control_type="ComboBox"
-        )
-        combo.wait("visible", timeout=15)
-        edit = combo.child_window(control_type="Edit")
-        edit.wait("enabled", timeout=10)
-        edit.set_focus()
-        edit.set_edit_text("")
-        edit.type_keys(product_name, with_spaces=True)
-        time.sleep(0.4)
-        edit.type_keys("{DOWN}")
-        time.sleep(0.2)
-        edit.type_keys("{ENTER}")
-        log(f"Продукт выбран: {product_name}")
-
-        # Ожидание нужного чекбокса (старая логика) — только для НЕ наборов
-        if not is_set:
-            try:
-                checkbox = self.main_window.child_window(
-                    auto_id="QApplication.MainWindow.centralwidget.Form.frmTasks.scrollArea.qt_scrollarea_viewport.sca.Form.main_frame.edit_frame.edit_task_main_frame.btnUsePrintedDM",
-                    control_type="CheckBox"
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO tasks (product, mandate, date, expiration_date, line, amount, use_printed_dm)
+                    VALUES (%s, current_date, current_date, current_date + interval '1 year', %s, %s, %s)
+                    RETURNING taskid
+                    """,
+                    (gtin, line_id, amount, use_printed_dm),
                 )
-                target_checkbox_text = "Типографские КМ"
-                log(f"Ожидаем чекбокс '{target_checkbox_text}'...")
-                for _ in range(35):
-                    if checkbox.window_text() == target_checkbox_text:
-                        log("Чекбокс переключился")
-                        break
-                    time.sleep(0.3)
-                else:
-                    log("Чекбокс не переключился вовремя")
-                time.sleep(0.4)
-            except Exception as e:
-                log(f"Ошибка проверки чекбокса: {e}")
+                taskid = cur.fetchone()[0]
 
-        unit_search_text = unit_search_text_override
-        if aggregation_button_title:
-            log(f"Выбираем агрегацию: {aggregation_button_title}")
-            agg_btn = self.main_window.child_window(title=aggregation_button_title, control_type="Button")
-            agg_btn.wait("visible", timeout=10)
-            agg_btn.click()
-            time.sleep(0.3)
+                if dims:
+                    execute_values(
+                        cur,
+                        "INSERT INTO tasks_dimensions (taskid, aggr_id) VALUES %s",
+                        [(taskid, aggr_id) for aggr_id in dims],
+                    )
 
-            if not unit_search_text_override:
-                unit_search_text = self._extract_unit_prefix(aggregation_button_title)
-                log(f"Ожидаемый префикс единицы измерения: '{unit_search_text}'")
+                if aggregate_rows:
+                    now = datetime.now()
+                    execute_values(
+                        cur,
+                        "INSERT INTO aggregates (unit_id, level, parent_id, datetime, taskid, status) VALUES %s",
+                        [
+                            (unit_id, lvl, parent_id, now, taskid, status)
+                            for (unit_id, lvl, parent_id, status) in aggregate_rows
+                        ],
+                    )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
-            if subtype_steps > 0:
-                log(f"Выбираем подтип: {subtype_steps} нажатий Down, enter={subtype_enter}")
-                self._click_subtype_arrow(agg_btn)
-                for _ in range(subtype_steps):
-                    self.main_window.type_keys("{DOWN}")
-                    time.sleep(0.05)
-                if subtype_enter:
-                    self.main_window.type_keys("{ENTER}")
-                    time.sleep(0.1)
-        else:
-            unit_search_text = "НБР" if is_set else " шт."
-
-        # Выбор линии
-        line_combo = self.main_window.child_window(
-            auto_id="QApplication.MainWindow.centralwidget.Form.frmTasks.scrollArea.qt_scrollarea_viewport.sca.Form.main_frame.edit_frame.edit_task_main_frame.cbxLine",
-            control_type="ComboBox"
-        )
-        line_combo.wait("visible", timeout=15)
-        log("ComboBox линии найден")
-        line_combo.set_focus()
-        line_combo.expand()
-        time.sleep(0.3)
-
-        safe_name = line_name.replace('{', '{{}')
-        safe_name = safe_name.replace('}', '{}}')
-        safe_name = safe_name.replace('(', '{(}')
-        safe_name = safe_name.replace(')', '{)}')
-
-        line_combo.type_keys(safe_name)
-        time.sleep(0.3)
-        line_combo.type_keys("{ENTER}")
-        log(f"Линия '{line_name}' выбрана клавиатурным поиском")
-
-        time.sleep(0.5)
-
-        # Проверка и переключение типа КМ — только для НЕ наборов
-        if not is_set:
-            km_checkbox = self.main_window.child_window(
-                auto_id="QApplication.MainWindow.centralwidget.Form.frmTasks.scrollArea.qt_scrollarea_viewport.sca.Form.main_frame.edit_frame.edit_task_main_frame.btnUsePrintedDM",
-                control_type="CheckBox"
-            )
-            km_checkbox.wait("visible", timeout=10)
-            current_km = km_checkbox.window_text()
-            log(f"Текущий тип КМ на форме: '{current_km}', требуется: '{km_type}'")
-
-            if current_km != km_type:
-                log(f"Переключаем чекбокс с '{current_km}' на '{km_type}'")
-                km_checkbox.click()
-                for _ in range(20):
-                    if km_checkbox.window_text() == km_type:
-                        log("Чекбокс переключился успешно")
-                        break
-                    time.sleep(0.1)
-                else:
-                    log("Внимание: не удалось подтвердить переключение чекбокса")
-                time.sleep(0.3)
-            else:
-                log(f"Тип КМ уже '{km_type}', переключение не требуется")
-
-        # Поиск спиннера количества
-        spinners = [s for s in self.main_window.descendants(control_type="Spinner") if unit_search_text in s.window_text()]
-        if not spinners:
-            spinners = [s for s in self.main_window.descendants(control_type="Spinner") if " шт." in s.window_text()]
-        if not spinners:
-            raise RuntimeError(f"Spinner с текстом '{unit_search_text}' не найден")
-        spinner = spinners[0]
-        log(f"Найден Spinner: '{spinner.window_text()}'")
-
-        spinner.set_focus()
-        try:
-            spinner.click()
-        except:
-            pass
-
-        spinner.type_keys("{DELETE}")
-        spinner.type_keys("^a")
-        spinner.type_keys(str(quantity), with_spaces=True)
-        log(f"Установлено количество: {quantity}")
-
-        save_btn = self.main_window.child_window(title="Сохранить", control_type="Button")
-        save_btn.wait("enabled", timeout=15)
-        save_btn.click()
-        log("Задание сохранено")
-        time.sleep(0.15)
+        log(f"Задание создано успешно, taskid={taskid}")
+        return taskid
 
     def stop(self):
-        if self.main_window:
+        if self.conn:
             try:
-                self.main_window.close()
-                log("DMC Manager закрыт")
+                self.conn.close()
+                log("Соединение с базой данных закрыто")
             except Exception as e:
-                log(f"Ошибка при закрытии: {e}")
+                log(f"Ошибка при закрытии соединения: {e}")
+            finally:
+                self.conn = None
