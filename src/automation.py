@@ -204,11 +204,13 @@ class TaskExecutor:
             raise DMCApiError(f"Ошибка API DMC ({url}), HTTP {resp.status_code}: {detail}")
         return data.get("data", data)
 
-    def create_task(self, product_name, line_name, level, agg_names, quantity, use_printed_dm):
+    def create_task(self, product_name, line_name, level, agg_names, quantity, use_printed_dm,
+                    marking_system=None, shift_number=None, stock_number=None, boiler_number=None):
         log(
             f"Создание задания: продукт='{product_name}', линия='{line_name}', "
             f"уровень={level}, агрегаты={agg_names}, кол-во={quantity}, "
-            f"типографские_КМ={use_printed_dm}"
+            f"типографские_КМ={use_printed_dm}, маркировка={marking_system}, "
+            f"смена={shift_number}, партия={stock_number}, варка={boiler_number}"
         )
 
         gtin = db.fetch_gtin(product_name)
@@ -230,21 +232,15 @@ class TaskExecutor:
             "date": today,
             "amount": amount,
             "use_printed_dm": use_printed_dm,
-            # marking_system: у всех заданий, созданных через DMC Manager,
-            # это поле всегда "CZ" (Честный Знак); по умолчанию (если не
-            # передать) API оставляет его NULL, что и приводило к ошибке
-            # pydantic-валидации при последующем чтении задания через API.
-            "marking_system": "CZ",
-            # expiration_date намеренно НЕ передаём — DMC сама вычислит её
-            # "на лету" исходя из срока годности (lifetime), заданного в
-            # карточке продукции. Это точнее, чем наш прежний фиксированный
-            # "+1 год".
+            "marking_system": marking_system or "CZ",
         }
+        if shift_number:
+            task_payload["shift_number"] = shift_number
+        if stock_number:
+            task_payload["stock_number"] = stock_number
+        if boiler_number:
+            task_payload["boiler_number"] = boiler_number
         if dims:
-            # ВАЖНО: aggr_id передаём, только если список непустой — по
-            # документации пустой список aggr_id: [] считается ошибкой
-            # валидации (422). Если агрегации нет, поле вообще не включаем
-            # в тело запроса.
             task_payload["aggr_id"] = dims
 
         # Физические коды агрегатов (SSCC) генерировать и отправлять не
