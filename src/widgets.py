@@ -3,6 +3,94 @@
 
 import customtkinter as ctk
 
+import theme as t
+from paths import ICON_FILE
+
+
+def set_window_icon(win):
+    icon = str(ICON_FILE)
+    try:
+        win.iconbitmap(icon)
+    except Exception:
+        return
+    # customtkinter сбрасывает иконку окна вскоре после создания из-за
+    # своей обработки тёмного заголовка — переустанавливаем через паузу.
+    win.after(250, lambda: win.iconbitmap(icon) if win.winfo_exists() else None)
+
+
+def _themed_dialog(master, title, message, buttons):
+    """Модальный CTkToplevel в теме приложения. buttons — список
+    (текст, kwargs_для_CTkButton, значение_результата)."""
+    win = ctk.CTkToplevel(master)
+    win.withdraw()
+    win.title(title)
+    win.configure(fg_color=t.COLOR_BG)
+    win.resizable(False, False)
+    set_window_icon(win)
+    result = {"value": buttons[-1][2]}
+
+    box = ctk.CTkFrame(win, fg_color=t.COLOR_SURFACE, corner_radius=14,
+                        border_width=1, border_color=t.COLOR_BORDER_SOFT)
+    box.pack(fill="both", expand=True, padx=12, pady=12)
+    ctk.CTkLabel(box, text=title, font=t.FONT_SECTION,
+                 text_color=t.COLOR_TEXT).pack(padx=28, pady=(18, 6))
+    ctk.CTkLabel(box, text=message, font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED,
+                 wraplength=360, justify="center").pack(padx=28, pady=(0, 16))
+
+    row = ctk.CTkFrame(box, fg_color="transparent")
+    row.pack(pady=(0, 18))
+
+    def pick(value):
+        result["value"] = value
+        win.destroy()
+
+    for text, kwargs, value in buttons:
+        ctk.CTkButton(row, text=text, width=110, height=34,
+                      command=lambda v=value: pick(v), **kwargs).pack(side="left", padx=6)
+
+    win.bind("<Escape>", lambda e: pick(buttons[-1][2]))
+    win.protocol("WM_DELETE_WINDOW", lambda: pick(buttons[-1][2]))
+
+    win.update_idletasks()
+    w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    if master.winfo_ismapped():
+        x = master.winfo_rootx() + (master.winfo_width() - w) // 2
+        y = master.winfo_rooty() + (master.winfo_height() - h) // 2
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+    win.deiconify()
+    win.transient(master)
+    try:
+        win.grab_set()
+    except Exception:
+        pass
+    win.focus_set()
+    master.wait_window(win)
+    return result["value"]
+
+
+def show_error(master, title, message):
+    """Themed-замена tkinter.messagebox.showerror."""
+    _themed_dialog(master, title, message, [
+        ("ОК", t.accent_button_style(fg_color=t.COLOR_RED_SOFT, hover_color=t.COLOR_RED,
+                                      text_color=t.COLOR_RED), True),
+    ])
+
+
+def show_info(master, title, message):
+    """Themed-замена tkinter.messagebox.showinfo."""
+    _themed_dialog(master, title, message, [
+        ("ОК", t.accent_button_style(), True),
+    ])
+
+
+def ask_yesno(master, title, message) -> bool:
+    """Themed-замена tkinter.messagebox.askyesno."""
+    return _themed_dialog(master, title, message, [
+        ("Да", t.accent_button_style(), True),
+        ("Отмена", dict(fg_color=t.COLOR_SURFACE_3, hover_color=t.COLOR_ACCENT_SOFT,
+                        text_color=t.COLOR_TEXT), False),
+    ])
+
 
 _IGNORED_KEYSYMS = frozenset({
     "Up", "Down", "Return", "Escape", "Tab", "ISO_Left_Tab",
@@ -32,7 +120,7 @@ class CTkAutocompleteEntry(ctk.CTkFrame):
 
         self._popup_fg_color = popup_fg_color
         self._popup_border_color = popup_border_color
-        self._row_hover_color = row_hover_color or "gray28"
+        self._row_hover_color = row_hover_color or t.COLOR_SURFACE_3
 
         entry_font = font or ctk.CTkFont(size=13)
         entry_kwargs = {}

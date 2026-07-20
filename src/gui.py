@@ -7,15 +7,16 @@ import subprocess
 import threading
 
 import customtkinter as ctk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
 
 import db
-from paths import QUEUE_FILE, LOG_DIR
+import theme as t
+from paths import QUEUE_FILE, LOG_DIR, ICON_FILE, ensure_queues_dir
 from automation import (
     TaskExecutor, calculate_structure, AggregationError, LOG_FILE,
     get_api_settings, save_api_settings, test_api_connection,
 )
-from widgets import CTkAutocompleteEntry
+from widgets import CTkAutocompleteEntry, show_error, show_info, ask_yesno
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
@@ -31,66 +32,14 @@ MARKING_EZ = "Электронный Знак"
 PREVIEW_DEBOUNCE_MS = 400
 
 
-COLOR_BG = "#181622"           # фон окна целиком
-COLOR_BG_SIDEBAR = "#121020"   # сайдбар — чуть темнее основного фона
-COLOR_SURFACE = "#242038"      # карточки/панели
-COLOR_SURFACE_2 = "#2d2846"    # вложенные элементы, поля ввода
-COLOR_SURFACE_3 = "#3a3358"    # hover / активные элементы
-COLOR_BORDER = "#3d3760"       # рамки, разделители
-COLOR_BORDER_SOFT = "#2c2745"
-
-COLOR_TEXT = "#f1eefc"         # основной текст
-COLOR_TEXT_MUTED = "#9089b8"   # приглушённый текст (подписи, статус)
-COLOR_TEXT_DIM = "#6f6894"     # ещё более приглушённый (плейсхолдеры)
-
-COLOR_ACCENT = "#b58bff"       # фирменный лавандовый — акцент приложения
-COLOR_ACCENT_HOVER = "#9d6cf5"
-COLOR_ACCENT_SOFT = "#372c5c"
-COLOR_ACCENT_TEXT_ON = "#1c1730"  # тёмный текст поверх акцентных кнопок
-
-COLOR_PINK = "#ff7ec9"
-COLOR_PINK_SOFT = "#4a2c47"
-
-COLOR_CYAN = "#7fe3f7"
-COLOR_CYAN_SOFT = "#1f3a45"
-
-COLOR_GREEN = "#5af7ab"
-COLOR_GREEN_HOVER = "#3fdb90"
-COLOR_GREEN_SOFT = "#1c3a2f"
-
-COLOR_RED = "#ff6b8b"
-COLOR_RED_HOVER = "#e84f70"
-COLOR_RED_SOFT = "#3d1f2b"
-
-FONT_TITLE = ("Segoe UI", 21, "bold")
-FONT_SUBTITLE = ("Segoe UI", 12)
-FONT_SECTION = ("Segoe UI", 15, "bold")
-FONT_LABEL = ("Segoe UI", 12)
-FONT_SMALL = ("Segoe UI", 11)
-FONT_ROW_TITLE = ("Segoe UI", 13, "bold")
-FONT_ROW_SUB = ("Segoe UI", 11)
-
-
-def _autocomplete_style():
-
-    return dict(
-        fg_color=COLOR_SURFACE_2,
-        border_color=COLOR_BORDER,
-        text_color=COLOR_TEXT,
-        placeholder_text_color=COLOR_TEXT_DIM,
-        popup_fg_color=COLOR_SURFACE,
-        popup_border_color=COLOR_ACCENT_SOFT,
-        row_hover_color=COLOR_SURFACE_3,
-    )
-
-
 class KMTaskerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("KMTasker")
         self.geometry("1320x920")
         self.minsize(1100, 760)
-        self.configure(fg_color=COLOR_BG)
+        self.configure(fg_color=t.COLOR_BG)
+        self._set_window_icon(self)
 
         # ---- состояние ----
         self.queue_data = {}       # iid -> spec (dict)
@@ -138,10 +87,21 @@ class KMTaskerApp(ctk.CTk):
                 pass
 
    
+    def _set_window_icon(self, win):
+        icon = str(ICON_FILE)
+        try:
+            win.iconbitmap(icon)
+        except Exception:
+            return
+        # customtkinter сбрасывает иконку окна вскоре после создания из-за
+        # своей обработки тёмного заголовка — переустанавливаем через паузу.
+        win.after(250, lambda: win.iconbitmap(icon) if win.winfo_exists() else None)
+
     def _setup_modal_dialog(self, win, width, height):
         win.geometry(f"{width}x{height}")
 
         win.minsize(width, height)
+        self._set_window_icon(win)
         win.grab_set()
 
         state = {"warned_at": 0}
@@ -157,8 +117,8 @@ class KMTaskerApp(ctk.CTk):
             except Exception:
                 pass
             label = ctk.CTkLabel(
-                win, text=text, fg_color=COLOR_RED, text_color="#1c1013",
-                corner_radius=8, font=FONT_LABEL,
+                win, text=text, fg_color=t.COLOR_RED, text_color="#1c1013",
+                corner_radius=8, font=t.FONT_LABEL,
             )
             label.place(relx=0.5, rely=0.03, anchor="n")
             win.after(1800, lambda: label.destroy() if label.winfo_exists() else None)
@@ -197,34 +157,34 @@ class KMTaskerApp(ctk.CTk):
 
 
     def _build_sidebar(self):
-        sidebar = ctk.CTkFrame(self, width=230, corner_radius=0, fg_color=COLOR_BG_SIDEBAR)
+        sidebar = ctk.CTkFrame(self, width=230, corner_radius=0, fg_color=t.COLOR_BG_SIDEBAR)
         sidebar.grid(row=0, column=0, sticky="nswe")
         sidebar.grid_propagate(False)
 
-        ctk.CTkLabel(sidebar, text="📦 KMTasker", font=FONT_TITLE, text_color=COLOR_ACCENT).pack(
+        ctk.CTkLabel(sidebar, text="📦 KMTasker", font=t.FONT_TITLE, text_color=t.COLOR_ACCENT).pack(
             padx=20, pady=(24, 0), anchor="w")
-        ctk.CTkLabel(sidebar, text="Создание заданий в БД", font=FONT_SUBTITLE,
-                     text_color=COLOR_TEXT_MUTED).pack(padx=20, pady=(0, 20), anchor="w")
+        ctk.CTkLabel(sidebar, text="Создание заданий в БД", font=t.FONT_SUBTITLE,
+                     text_color=t.COLOR_TEXT_MUTED).pack(padx=20, pady=(0, 20), anchor="w")
 
-        ctk.CTkFrame(sidebar, height=1, fg_color=COLOR_BORDER).pack(fill="x", padx=16, pady=(0, 16))
+        ctk.CTkFrame(sidebar, height=1, fg_color=t.COLOR_BORDER).pack(fill="x", padx=16, pady=(0, 16))
 
         def side_btn(text, command):
             return ctk.CTkButton(
                 sidebar, text=text, command=command, anchor="w",
-                fg_color="transparent", text_color=COLOR_TEXT,
-                hover_color=COLOR_SURFACE_2, font=FONT_LABEL, height=38,
+                fg_color="transparent", text_color=t.COLOR_TEXT,
+                hover_color=t.COLOR_SURFACE_2, font=t.FONT_LABEL, height=38,
             )
 
         side_btn("🔄  Обновить справочники", self.refresh_reference_data).pack(fill="x", padx=12, pady=3)
         side_btn("📤  Экспорт очереди", self.export_queue).pack(fill="x", padx=12, pady=3)
         side_btn("📥  Импорт очереди", self.import_queue).pack(fill="x", padx=12, pady=3)
         side_btn("🧹  Очистить очередь", self.clear_queue).pack(fill="x", padx=12, pady=3)
-        ctk.CTkFrame(sidebar, height=1, fg_color=COLOR_BORDER).pack(fill="x", padx=16, pady=16)
+        ctk.CTkFrame(sidebar, height=1, fg_color=t.COLOR_BORDER).pack(fill="x", padx=16, pady=16)
         side_btn("⚙️  Настройки БД", self.open_db_settings).pack(fill="x", padx=12, pady=3)
         side_btn("📁  Открыть папку логов", self.open_logs).pack(fill="x", padx=12, pady=3)
         side_btn("🗑️  Очистить лог", self.clear_log).pack(fill="x", padx=12, pady=3)
 
-        ctk.CTkFrame(sidebar, height=1, fg_color=COLOR_BORDER).pack(fill="x", padx=16, pady=16)
+        ctk.CTkFrame(sidebar, height=1, fg_color=t.COLOR_BORDER).pack(fill="x", padx=16, pady=16)
         side_btn("🔁  Перезапустить приложение", self.restart_application).pack(fill="x", padx=12, pady=3)
 
     def _build_main_area(self):
@@ -239,32 +199,32 @@ class KMTaskerApp(ctk.CTk):
 
     # ---------------- Карточка "Новое задание" ----------------
     def _build_task_form(self, parent):
-        card = ctk.CTkFrame(parent, corner_radius=14, fg_color=COLOR_SURFACE,
-                             border_width=1, border_color=COLOR_BORDER_SOFT, height=480)
+        card = ctk.CTkFrame(parent, corner_radius=14, fg_color=t.COLOR_SURFACE,
+                             border_width=1, border_color=t.COLOR_BORDER_SOFT, height=480)
         card.grid(row=0, column=0, sticky="we", pady=(0, 16))
         card.grid_propagate(False)
         card.grid_columnconfigure((0, 1), weight=1)
 
-        ctk.CTkLabel(card, text="Новое задание", font=FONT_SECTION, text_color=COLOR_TEXT).grid(
+        ctk.CTkLabel(card, text="Новое задание", font=t.FONT_SECTION, text_color=t.COLOR_TEXT).grid(
             row=0, column=0, columnspan=2, sticky="w", padx=20, pady=(16, 10))
 
-        ctk.CTkLabel(card, text="Продукт", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).grid(
+        ctk.CTkLabel(card, text="Продукт", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).grid(
             row=1, column=0, sticky="w", padx=20)
         self.product_field = CTkAutocompleteEntry(
             card, values=self.products, width=380,
             placeholder_text="Начните вводить название...",
             on_select=self.on_product_selected,
-            **_autocomplete_style(),
+            **t.autocomplete_style(),
         )
         self.product_field.grid(row=2, column=0, sticky="we", padx=20, pady=(2, 14))
 
-        ctk.CTkLabel(card, text="Линия", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).grid(
+        ctk.CTkLabel(card, text="Линия", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).grid(
             row=1, column=1, sticky="w", padx=20)
         self.line_field = CTkAutocompleteEntry(
             card, values=self.lines, width=280,
             placeholder_text="Название линии...",
             on_select=lambda v: None,
-            **_autocomplete_style(),
+            **t.autocomplete_style(),
         )
         self.line_field.grid(row=2, column=1, sticky="we", padx=20, pady=(2, 14))
 
@@ -273,38 +233,38 @@ class KMTaskerApp(ctk.CTk):
 
         level_box = ctk.CTkFrame(row3, fg_color="transparent")
         level_box.pack(side="left", padx=(0, 24))
-        ctk.CTkLabel(level_box, text="Уровень агрегации", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(anchor="w")
+        ctk.CTkLabel(level_box, text="Уровень агрегации", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
         self.level_var = ctk.StringVar(value=NO_AGGREGATION)
         self.level_menu = ctk.CTkOptionMenu(
             level_box, values=[NO_AGGREGATION], variable=self.level_var,
             command=self.on_level_selected, width=170,
-            fg_color=COLOR_SURFACE_2, button_color=COLOR_ACCENT,
-            button_hover_color=COLOR_ACCENT_HOVER, text_color=COLOR_TEXT,
-            dropdown_fg_color=COLOR_SURFACE, dropdown_hover_color=COLOR_SURFACE_2,
-            dropdown_text_color=COLOR_TEXT,
+            fg_color=t.COLOR_SURFACE_2, button_color=t.COLOR_ACCENT,
+            button_hover_color=t.COLOR_ACCENT_HOVER, text_color=t.COLOR_TEXT,
+            dropdown_fg_color=t.COLOR_SURFACE, dropdown_hover_color=t.COLOR_SURFACE_2,
+            dropdown_text_color=t.COLOR_TEXT,
         )
         self.level_menu.pack(anchor="w", pady=(4, 0))
 
         qty_box = ctk.CTkFrame(row3, fg_color="transparent")
         qty_box.pack(side="left", padx=(0, 24))
-        ctk.CTkLabel(qty_box, text="Количество", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(anchor="w")
+        ctk.CTkLabel(qty_box, text="Количество", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
         qty_stepper = ctk.CTkFrame(qty_box, fg_color="transparent")
         qty_stepper.pack(anchor="w", pady=(4, 0))
         self.quantity_var = ctk.StringVar(value="1")
         ctk.CTkButton(qty_stepper, text="\u2212", width=32, height=32,
-                      fg_color=COLOR_SURFACE_2, hover_color=COLOR_SURFACE_3, text_color=COLOR_TEXT,
+                      fg_color=t.COLOR_SURFACE_2, hover_color=t.COLOR_SURFACE_3, text_color=t.COLOR_TEXT,
                       command=lambda: self._step_quantity(-1)).pack(side="left")
         ctk.CTkEntry(qty_stepper, textvariable=self.quantity_var, width=64, height=32,
-                     fg_color=COLOR_SURFACE_2, border_color=COLOR_BORDER, text_color=COLOR_TEXT,
+                     fg_color=t.COLOR_SURFACE_2, border_color=t.COLOR_BORDER, text_color=t.COLOR_TEXT,
                      justify="center").pack(side="left", padx=6)
         ctk.CTkButton(qty_stepper, text="+", width=32, height=32,
-                      fg_color=COLOR_SURFACE_2, hover_color=COLOR_SURFACE_3, text_color=COLOR_TEXT,
+                      fg_color=t.COLOR_SURFACE_2, hover_color=t.COLOR_SURFACE_3, text_color=t.COLOR_TEXT,
                       command=lambda: self._step_quantity(1)).pack(side="left")
         self.quantity_var.trace_add("write", lambda *a: self._schedule_preview_update())
 
         km_box = ctk.CTkFrame(row3, fg_color="transparent")
         km_box.pack(side="left", padx=(0, 24))
-        ctk.CTkLabel(km_box, text="Тип КМ", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(anchor="w")
+        ctk.CTkLabel(km_box, text="Тип КМ", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
         self.km_type_switch_var = ctk.BooleanVar(value=False)
         self.km_switch_label_var = ctk.StringVar(value=KM_TYPE_OWN)
         switch_row = ctk.CTkFrame(km_box, fg_color="transparent")
@@ -312,30 +272,30 @@ class KMTaskerApp(ctk.CTk):
         ctk.CTkSwitch(
             switch_row, text="", variable=self.km_type_switch_var,
             onvalue=True, offvalue=False, command=self._on_km_switch, width=40,
-            fg_color=COLOR_SURFACE_3, progress_color=COLOR_ACCENT, button_color=COLOR_TEXT,
+            fg_color=t.COLOR_SURFACE_3, progress_color=t.COLOR_ACCENT, button_color=t.COLOR_TEXT,
         ).pack(side="left")
-        ctk.CTkLabel(switch_row, textvariable=self.km_switch_label_var, font=FONT_LABEL,
-                     text_color=COLOR_TEXT).pack(side="left", padx=(8, 0))
+        ctk.CTkLabel(switch_row, textvariable=self.km_switch_label_var, font=t.FONT_LABEL,
+                     text_color=t.COLOR_TEXT).pack(side="left", padx=(8, 0))
 
         preview_box = ctk.CTkFrame(row3, fg_color="transparent")
         preview_box.pack(side="right")
         self.preview_var = ctk.StringVar(value="Итого КМ: \u2014")
         ctk.CTkLabel(preview_box, textvariable=self.preview_var, font=("Segoe UI", 15, "bold"),
-                     text_color=COLOR_GREEN).pack(anchor="e")
+                     text_color=t.COLOR_GREEN).pack(anchor="e")
 
         row4 = ctk.CTkFrame(card, fg_color="transparent")
         row4.grid(row=4, column=0, columnspan=2, sticky="we", padx=20, pady=(14, 4))
 
         marking_box = ctk.CTkFrame(row4, fg_color="transparent")
         marking_box.pack(side="left", padx=(0, 24))
-        ctk.CTkLabel(marking_box, text="Тип маркировки", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(anchor="w")
+        ctk.CTkLabel(marking_box, text="Тип маркировки", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
         self.marking_var = ctk.StringVar(value=MARKING_CZ)
         self.marking_menu = ctk.CTkOptionMenu(
             marking_box, values=[MARKING_CZ, MARKING_EZ], variable=self.marking_var,
-            width=200, fg_color=COLOR_SURFACE_2, button_color=COLOR_ACCENT,
-            button_hover_color=COLOR_ACCENT_HOVER, text_color=COLOR_TEXT,
-            dropdown_fg_color=COLOR_SURFACE, dropdown_hover_color=COLOR_SURFACE_2,
-            dropdown_text_color=COLOR_TEXT,
+            width=200, fg_color=t.COLOR_SURFACE_2, button_color=t.COLOR_ACCENT,
+            button_hover_color=t.COLOR_ACCENT_HOVER, text_color=t.COLOR_TEXT,
+            dropdown_fg_color=t.COLOR_SURFACE, dropdown_hover_color=t.COLOR_SURFACE_2,
+            dropdown_text_color=t.COLOR_TEXT,
         )
         self.marking_menu.pack(anchor="w", pady=(4, 0))
 
@@ -344,26 +304,26 @@ class KMTaskerApp(ctk.CTk):
 
         shift_box = ctk.CTkFrame(row5, fg_color="transparent")
         shift_box.pack(side="left", padx=(0, 12))
-        ctk.CTkLabel(shift_box, text="Смена", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(anchor="w")
+        ctk.CTkLabel(shift_box, text="Смена", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
         self.shift_var = ctk.StringVar(value="")
         ctk.CTkEntry(shift_box, textvariable=self.shift_var, width=80, placeholder_text="№",
-                     fg_color=COLOR_SURFACE_2, border_color=COLOR_BORDER, text_color=COLOR_TEXT).pack(
+                     fg_color=t.COLOR_SURFACE_2, border_color=t.COLOR_BORDER, text_color=t.COLOR_TEXT).pack(
             anchor="w", pady=(4, 0))
 
         stock_box = ctk.CTkFrame(row5, fg_color="transparent")
         stock_box.pack(side="left", padx=(0, 12))
-        ctk.CTkLabel(stock_box, text="Партия", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(anchor="w")
+        ctk.CTkLabel(stock_box, text="Партия", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
         self.stock_var = ctk.StringVar(value="")
         ctk.CTkEntry(stock_box, textvariable=self.stock_var, width=80, placeholder_text="№",
-                     fg_color=COLOR_SURFACE_2, border_color=COLOR_BORDER, text_color=COLOR_TEXT).pack(
+                     fg_color=t.COLOR_SURFACE_2, border_color=t.COLOR_BORDER, text_color=t.COLOR_TEXT).pack(
             anchor="w", pady=(4, 0))
 
         boiler_box = ctk.CTkFrame(row5, fg_color="transparent")
         boiler_box.pack(side="left", padx=(0, 12))
-        ctk.CTkLabel(boiler_box, text="Варка", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(anchor="w")
+        ctk.CTkLabel(boiler_box, text="Варка", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
         self.boiler_var = ctk.StringVar(value="")
         ctk.CTkEntry(boiler_box, textvariable=self.boiler_var, width=80, placeholder_text="№",
-                     fg_color=COLOR_SURFACE_2, border_color=COLOR_BORDER, text_color=COLOR_TEXT).pack(
+                     fg_color=t.COLOR_SURFACE_2, border_color=t.COLOR_BORDER, text_color=t.COLOR_TEXT).pack(
             anchor="w", pady=(4, 0))
 
         self.agg_names_frame = ctk.CTkFrame(card, fg_color="transparent", height=60)
@@ -375,7 +335,7 @@ class KMTaskerApp(ctk.CTk):
         ctk.CTkButton(
             add_row, text="\u2795  Добавить в очередь", command=self.add_to_queue,
             height=40, font=("Segoe UI", 13, "bold"),
-            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER, text_color=COLOR_ACCENT_TEXT_ON,
+            fg_color=t.COLOR_ACCENT, hover_color=t.COLOR_ACCENT_HOVER, text_color=t.COLOR_ACCENT_TEXT_ON,
         ).pack(side="right")
 
     def _on_km_switch(self):
@@ -391,20 +351,20 @@ class KMTaskerApp(ctk.CTk):
 
     # ---------------- Секция очереди ----------------
     def _build_queue_section(self, parent):
-        section = ctk.CTkFrame(parent, corner_radius=14, fg_color=COLOR_SURFACE,
-                                border_width=1, border_color=COLOR_BORDER_SOFT)
+        section = ctk.CTkFrame(parent, corner_radius=14, fg_color=t.COLOR_SURFACE,
+                                border_width=1, border_color=t.COLOR_BORDER_SOFT)
         section.grid(row=1, column=0, sticky="nswe", pady=(0, 16))
         section.grid_rowconfigure(1, weight=1)
         section.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(section, text="\U0001F4CB Очередь заданий", font=FONT_SECTION,
-                     text_color=COLOR_TEXT).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 8))
+        ctk.CTkLabel(section, text="\U0001F4CB Очередь заданий", font=t.FONT_SECTION,
+                     text_color=t.COLOR_TEXT).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 8))
 
 
         self.queue_scroll = ctk.CTkScrollableFrame(
             section, fg_color="transparent", height=340,
-            scrollbar_button_color=COLOR_SURFACE_3,
-            scrollbar_button_hover_color=COLOR_ACCENT,
+            scrollbar_button_color=t.COLOR_SURFACE_3,
+            scrollbar_button_hover_color=t.COLOR_ACCENT,
         )
         self.queue_scroll.grid(row=1, column=0, sticky="nswe", padx=12, pady=(0, 12))
         self.queue_scroll.grid_columnconfigure(0, weight=1)
@@ -421,8 +381,8 @@ class KMTaskerApp(ctk.CTk):
 
     # ---------------- Нижняя панель запуска ----------------
     def _build_run_bar(self, parent):
-        bar = ctk.CTkFrame(parent, corner_radius=14, fg_color=COLOR_SURFACE,
-                            border_width=1, border_color=COLOR_BORDER_SOFT)
+        bar = ctk.CTkFrame(parent, corner_radius=14, fg_color=t.COLOR_SURFACE,
+                            border_width=1, border_color=t.COLOR_BORDER_SOFT)
         bar.grid(row=2, column=0, sticky="we")
 
         btn_row = ctk.CTkFrame(bar, fg_color="transparent")
@@ -430,28 +390,28 @@ class KMTaskerApp(ctk.CTk):
 
         self.run_single_btn = ctk.CTkButton(
             btn_row, text="\u25B6\uFE0F  Запустить выбранное", command=self.start_single_task,
-            fg_color=COLOR_GREEN, hover_color=COLOR_GREEN_HOVER, text_color=COLOR_ACCENT_TEXT_ON,
+            fg_color=t.COLOR_GREEN, hover_color=t.COLOR_GREEN_HOVER, text_color=t.COLOR_ACCENT_TEXT_ON,
             height=40, font=("Segoe UI", 13, "bold"),
         )
         self.run_single_btn.pack(side="left", padx=(0, 10))
 
         self.run_queue_btn = ctk.CTkButton(
             btn_row, text="\U0001F680  Запустить очередь", command=self.start_queue,
-            fg_color=COLOR_GREEN, hover_color=COLOR_GREEN_HOVER, text_color=COLOR_ACCENT_TEXT_ON,
+            fg_color=t.COLOR_GREEN, hover_color=t.COLOR_GREEN_HOVER, text_color=t.COLOR_ACCENT_TEXT_ON,
             height=40, font=("Segoe UI", 13, "bold"),
         )
         self.run_queue_btn.pack(side="left")
 
-        self.progress = ctk.CTkProgressBar(bar, height=10, fg_color=COLOR_SURFACE_2,
-                                            progress_color=COLOR_ACCENT)
+        self.progress = ctk.CTkProgressBar(bar, height=10, fg_color=t.COLOR_SURFACE_2,
+                                            progress_color=t.COLOR_ACCENT)
         self.progress.set(0)
         self.progress.pack(fill="x", padx=16, pady=(4, 4))
 
-        self.task_status = ctk.CTkLabel(bar, text="", font=FONT_SMALL, text_color=COLOR_TEXT_MUTED)
+        self.task_status = ctk.CTkLabel(bar, text="", font=t.FONT_SMALL, text_color=t.COLOR_TEXT_MUTED)
         self.task_status.pack(padx=16, anchor="w")
 
         self.status_var = ctk.StringVar(value="Готов к работе")
-        ctk.CTkLabel(bar, textvariable=self.status_var, font=FONT_SMALL, text_color=COLOR_TEXT_MUTED).pack(
+        ctk.CTkLabel(bar, textvariable=self.status_var, font=t.FONT_SMALL, text_color=t.COLOR_TEXT_MUTED).pack(
             padx=16, pady=(0, 12), anchor="w")
 
    
@@ -462,13 +422,13 @@ class KMTaskerApp(ctk.CTk):
         except Exception as e:
             self.products = []
             if show_errors:
-                messagebox.showerror("Ошибка БД", f"Не удалось загрузить список продуктов:\n{e}")
+                show_error(self, "Ошибка БД", f"Не удалось загрузить список продуктов:\n{e}")
         try:
             self.lines = db.fetch_lines()
         except Exception as e:
             self.lines = []
             if show_errors:
-                messagebox.showerror("Ошибка БД", f"Не удалось загрузить список линий:\n{e}")
+                show_error(self, "Ошибка БД", f"Не удалось загрузить список линий:\n{e}")
 
     def refresh_reference_data(self):
         self._async_reload_reference_data("Справочники обновлены из БД", show_success_msg=True)
@@ -495,7 +455,7 @@ class KMTaskerApp(ctk.CTk):
         if err:
             self.status_var.set("Подключитесь к БД через ⚙️ Настройки")
             if not is_startup:
-                messagebox.showerror(
+                show_error(self,
                     "Ошибка БД",
                     f"Не удалось загрузить справочники:\n{err}\n\n"
                     "Проверьте настройки подключения (⚙️ Настройки БД).",
@@ -503,7 +463,7 @@ class KMTaskerApp(ctk.CTk):
         else:
             self.status_var.set(ok_status)
             if show_success_msg:
-                messagebox.showinfo("Успех", "✅ Справочники успешно обновлены!")
+                show_info(self, "Успех", "✅ Справочники успешно обновлены!")
 
     # ======================================================================
     # Проверка БД и API при запуске
@@ -532,15 +492,13 @@ class KMTaskerApp(ctk.CTk):
         if not db_ok or not api_ok:
             win = ctk.CTkToplevel(self)
             win.title("Настройка подключений")
-            win.geometry("500x320")
-            win.minsize(500, 320)
-            win.grab_set()
+            self._setup_modal_dialog(win, 500, 320)
 
             msg_frame = ctk.CTkFrame(win, fg_color="transparent")
             msg_frame.pack(fill="both", expand=True, padx=24, pady=24)
 
-            ctk.CTkLabel(msg_frame, text="⚠️ Ошибка подключения", font=FONT_SECTION,
-                         text_color=COLOR_TEXT).pack(anchor="w", pady=(0, 12))
+            ctk.CTkLabel(msg_frame, text="⚠️ Ошибка подключения", font=t.FONT_SECTION,
+                         text_color=t.COLOR_TEXT).pack(anchor="w", pady=(0, 12))
 
             status_text = "Пожалуйста, настройте подключения для работы приложения:\n\n"
             if not db_ok:
@@ -548,7 +506,7 @@ class KMTaskerApp(ctk.CTk):
             if not api_ok:
                 status_text += "❌ REST API недоступен\n"
 
-            ctk.CTkLabel(msg_frame, text=status_text, font=FONT_LABEL, text_color=COLOR_TEXT_MUTED,
+            ctk.CTkLabel(msg_frame, text=status_text, font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED,
                          justify="left").pack(anchor="w", pady=(0, 12))
 
             btn_frame = ctk.CTkFrame(win, fg_color="transparent")
@@ -560,13 +518,13 @@ class KMTaskerApp(ctk.CTk):
 
             ctk.CTkButton(
                 btn_frame, text="⚙️  Открыть настройки", command=open_settings,
-                fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER, text_color=COLOR_ACCENT_TEXT_ON,
+                fg_color=t.COLOR_ACCENT, hover_color=t.COLOR_ACCENT_HOVER, text_color=t.COLOR_ACCENT_TEXT_ON,
                 height=40,
             ).pack(fill="x", padx=(0, 10), side="left", expand=True)
 
             ctk.CTkButton(
                 btn_frame, text="Закрыть", command=win.destroy,
-                fg_color=COLOR_SURFACE_2, hover_color=COLOR_SURFACE_3, text_color=COLOR_TEXT,
+                fg_color=t.COLOR_SURFACE_2, hover_color=t.COLOR_SURFACE_3, text_color=t.COLOR_TEXT,
                 height=40,
             ).pack(fill="x", side="left", expand=True)
 
@@ -585,7 +543,7 @@ class KMTaskerApp(ctk.CTk):
         btns = ctk.CTkFrame(win, fg_color="transparent")
         btns.pack(side="bottom", pady=16)
 
-        status_label = ctk.CTkLabel(win, text="", font=FONT_SMALL, wraplength=420, justify="left")
+        status_label = ctk.CTkLabel(win, text="", font=t.FONT_SMALL, wraplength=420, justify="left")
         status_label.pack(side="bottom", padx=24, pady=(4, 0), anchor="w")
 
         content = ctk.CTkFrame(win, fg_color="transparent")
@@ -595,25 +553,25 @@ class KMTaskerApp(ctk.CTk):
         api_fields = {}
 
         def add_field(parent_frame, label_text, key, store, show=None):
-            ctk.CTkLabel(parent_frame, text=label_text, font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(
+            ctk.CTkLabel(parent_frame, text=label_text, font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(
                 anchor="w", padx=24, pady=(14, 2))
             var = ctk.StringVar(value=str(store.get(key, "")))
             entry = ctk.CTkEntry(parent_frame, textvariable=var, width=540, show=show,
-                                  fg_color=COLOR_SURFACE_2, border_color=COLOR_BORDER, text_color=COLOR_TEXT)
+                                  fg_color=t.COLOR_SURFACE_2, border_color=t.COLOR_BORDER, text_color=t.COLOR_TEXT)
             entry.pack(padx=24, fill="x")
             return var
 
-        ctk.CTkLabel(content, text="База данных (PostgreSQL) — справочники", font=FONT_SECTION,
-                     text_color=COLOR_TEXT).pack(anchor="w", padx=24, pady=(16, 0))
+        ctk.CTkLabel(content, text="База данных (PostgreSQL) — справочники", font=t.FONT_SECTION,
+                     text_color=t.COLOR_TEXT).pack(anchor="w", padx=24, pady=(16, 0))
         fields["host"] = add_field(content, "Хост (host)", "host", current)
         fields["port"] = add_field(content, "Порт (port)", "port", current)
         fields["dbname"] = add_field(content, "Имя базы данных (dbname)", "dbname", current)
         fields["user"] = add_field(content, "Пользователь (user)", "user", current)
         fields["password"] = add_field(content, "Пароль (password)", "password", current, show="*")
 
-        ctk.CTkFrame(content, height=1, fg_color=COLOR_BORDER).pack(fill="x", padx=24, pady=(18, 0))
-        ctk.CTkLabel(content, text="REST API DMC — создание заданий", font=FONT_SECTION,
-                     text_color=COLOR_TEXT).pack(anchor="w", padx=24, pady=(14, 0))
+        ctk.CTkFrame(content, height=1, fg_color=t.COLOR_BORDER).pack(fill="x", padx=24, pady=(18, 0))
+        ctk.CTkLabel(content, text="REST API DMC — создание заданий", font=t.FONT_SECTION,
+                     text_color=t.COLOR_TEXT).pack(anchor="w", padx=24, pady=(14, 0))
         api_fields["api_host"] = add_field(content, "Хост API (host)", "api_host", current_api)
         api_fields["api_port"] = add_field(content, "Порт API (port)", "api_port", current_api)
 
@@ -633,7 +591,7 @@ class KMTaskerApp(ctk.CTk):
             user = fields["user"].get().strip()
             password = fields["password"].get()
 
-            status_label.configure(text="Проверка подключения к БД...", text_color=COLOR_TEXT_MUTED)
+            status_label.configure(text="Проверка подключения к БД...", text_color=t.COLOR_TEXT_MUTED)
             set_buttons_busy(True)
 
             def worker():
@@ -646,7 +604,7 @@ class KMTaskerApp(ctk.CTk):
             api_host = api_fields["api_host"].get().strip()
             api_port = api_fields["api_port"].get().strip()
 
-            status_label.configure(text="Проверка подключения к API...", text_color=COLOR_TEXT_MUTED)
+            status_label.configure(text="Проверка подключения к API...", text_color=t.COLOR_TEXT_MUTED)
             set_buttons_busy(True)
 
             def worker():
@@ -658,9 +616,9 @@ class KMTaskerApp(ctk.CTk):
         def on_test_done(label, ok, err):
             set_buttons_busy(False)
             if ok:
-                status_label.configure(text=f"✅ Подключение к {label} успешно", text_color=COLOR_GREEN)
+                status_label.configure(text=f"✅ Подключение к {label} успешно", text_color=t.COLOR_GREEN)
             else:
-                status_label.configure(text=f"❌ Ошибка подключения к {label}: {err}", text_color=COLOR_RED)
+                status_label.configure(text=f"❌ Ошибка подключения к {label}: {err}", text_color=t.COLOR_RED)
 
         def do_save():
             host = fields["host"].get().strip()
@@ -671,10 +629,10 @@ class KMTaskerApp(ctk.CTk):
             api_host = api_fields["api_host"].get().strip()
             api_port = api_fields["api_port"].get().strip()
             if not host or not port or not dbname or not user:
-                status_label.configure(text="Заполните хост, порт, имя БД и пользователя.", text_color=COLOR_RED)
+                status_label.configure(text="Заполните хост, порт, имя БД и пользователя.", text_color=t.COLOR_RED)
                 return
             if not api_host or not api_port:
-                status_label.configure(text="Заполните хост и порт REST API.", text_color=COLOR_RED)
+                status_label.configure(text="Заполните хост и порт REST API.", text_color=t.COLOR_RED)
                 return
             db.save_db_settings(host, port, dbname, user, password)
             save_api_settings(api_host, api_port)
@@ -683,17 +641,17 @@ class KMTaskerApp(ctk.CTk):
             self._async_reload_reference_data("Справочники обновлены из БД")
 
         buttons["test_db"] = ctk.CTkButton(btns, text="Проверить БД", command=do_test_db, width=140,
-                                            fg_color=COLOR_CYAN_SOFT, hover_color=COLOR_SURFACE_3,
-                                            text_color=COLOR_CYAN, border_width=1, border_color=COLOR_CYAN)
+                                            fg_color=t.COLOR_CYAN_SOFT, hover_color=t.COLOR_SURFACE_3,
+                                            text_color=t.COLOR_CYAN, border_width=1, border_color=t.COLOR_CYAN)
         buttons["test_api"] = ctk.CTkButton(btns, text="Проверить API", command=do_test_api, width=140,
-                                             fg_color=COLOR_CYAN_SOFT, hover_color=COLOR_SURFACE_3,
-                                             text_color=COLOR_CYAN, border_width=1, border_color=COLOR_CYAN)
+                                             fg_color=t.COLOR_CYAN_SOFT, hover_color=t.COLOR_SURFACE_3,
+                                             text_color=t.COLOR_CYAN, border_width=1, border_color=t.COLOR_CYAN)
         buttons["save"] = ctk.CTkButton(btns, text="💾 Сохранить", command=do_save, width=130,
-                                         fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
-                                         text_color=COLOR_ACCENT_TEXT_ON)
+                                         fg_color=t.COLOR_ACCENT, hover_color=t.COLOR_ACCENT_HOVER,
+                                         text_color=t.COLOR_ACCENT_TEXT_ON)
         buttons["cancel"] = ctk.CTkButton(btns, text="Отмена", command=win.destroy, width=100,
-                                           fg_color=COLOR_SURFACE_2, hover_color=COLOR_SURFACE_3,
-                                           text_color=COLOR_TEXT)
+                                           fg_color=t.COLOR_SURFACE_2, hover_color=t.COLOR_SURFACE_3,
+                                           text_color=t.COLOR_TEXT)
         for b in (buttons["test_db"], buttons["test_api"], buttons["save"], buttons["cancel"]):
             b.pack(side="left", padx=6)
 
@@ -714,7 +672,7 @@ class KMTaskerApp(ctk.CTk):
                 if self._current_gtin:
                     levels = db.fetch_aggregation_levels(self._current_gtin)
             except Exception as e:
-                messagebox.showerror("Ошибка БД", f"Не удалось получить агрегаты продукта:\n{e}")
+                show_error(self, "Ошибка БД", f"Не удалось получить агрегаты продукта:\n{e}")
 
         values = [NO_AGGREGATION] + [f"{lv} уровень" for lv in levels]
         self.level_menu.configure(values=values)
@@ -747,23 +705,23 @@ class KMTaskerApp(ctk.CTk):
         for lv in range(0, level + 1):
             box = ctk.CTkFrame(self.agg_names_frame, fg_color="transparent")
             box.pack(side="left", padx=(0, 20))
-            ctk.CTkLabel(box, text=f"Агрегат {lv} ур.", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(anchor="w")
+            ctk.CTkLabel(box, text=f"Агрегат {lv} ур.", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
 
             names = []
             if self._current_gtin:
                 try:
                     names = db.fetch_aggregate_names(self._current_gtin, lv)
                 except Exception as e:
-                    messagebox.showerror("Ошибка БД", f"Не удалось получить агрегаты уровня {lv}:\n{e}")
+                    show_error(self, "Ошибка БД", f"Не удалось получить агрегаты уровня {lv}:\n{e}")
 
             var = ctk.StringVar(value=(names[0] if names else ""))
             menu = ctk.CTkOptionMenu(
                 box, values=(names if names else ["\u2014"]), variable=var,
                 command=lambda v: self._schedule_preview_update(), width=190,
-                fg_color=COLOR_SURFACE_2, button_color=COLOR_ACCENT,
-                button_hover_color=COLOR_ACCENT_HOVER, text_color=COLOR_TEXT,
-                dropdown_fg_color=COLOR_SURFACE, dropdown_hover_color=COLOR_SURFACE_2,
-                dropdown_text_color=COLOR_TEXT,
+                fg_color=t.COLOR_SURFACE_2, button_color=t.COLOR_ACCENT,
+                button_hover_color=t.COLOR_ACCENT_HOVER, text_color=t.COLOR_TEXT,
+                dropdown_fg_color=t.COLOR_SURFACE, dropdown_hover_color=t.COLOR_SURFACE_2,
+                dropdown_text_color=t.COLOR_TEXT,
             )
             menu.pack(anchor="w", pady=(4, 0))
             self.agg_name_widgets.append((box, menu, var, lv))
@@ -822,12 +780,12 @@ class KMTaskerApp(ctk.CTk):
         product_typed = self.product_field.get().strip()
         line_typed = self.line_field.get().strip()
         if not product_typed or not line_typed:
-            messagebox.showerror("Ошибка", "Выберите продукт и линию")
+            show_error(self, "Ошибка", "Выберите продукт и линию")
             return None
 
         product = self._resolve_existing(product_typed, self.products)
         if product is None:
-            messagebox.showerror(
+            show_error(self,
                 "Ошибка",
                 f"Продукт «{product_typed}» не найден в справочнике.\n"
                 "Выберите вариант из выпадающего списка.",
@@ -836,7 +794,7 @@ class KMTaskerApp(ctk.CTk):
 
         line = self._resolve_existing(line_typed, self.lines)
         if line is None:
-            messagebox.showerror(
+            show_error(self,
                 "Ошибка",
                 f"Линия «{line_typed}» не найдена в справочнике.\n"
                 "Выберите вариант из выпадающего списка.",
@@ -848,7 +806,7 @@ class KMTaskerApp(ctk.CTk):
             if quantity < 1:
                 raise ValueError
         except ValueError:
-            messagebox.showerror("Ошибка", "Количество должно быть целым положительным числом")
+            show_error(self, "Ошибка", "Количество должно быть целым положительным числом")
             return None
 
         level = self._get_selected_level()
@@ -857,7 +815,7 @@ class KMTaskerApp(ctk.CTk):
             agg_names = self._get_current_agg_names()
             for lv in range(0, level + 1):
                 if not agg_names.get(lv):
-                    messagebox.showerror("Ошибка", f"Выберите агрегат уровня {lv}")
+                    show_error(self, "Ошибка", f"Выберите агрегат уровня {lv}")
                     return None
 
         use_printed_dm = bool(self.km_type_switch_var.get())
@@ -914,33 +872,45 @@ class KMTaskerApp(ctk.CTk):
         if not self.queue_data:
             ctk.CTkLabel(
                 self.queue_scroll, text="Очередь пуста \u2014 добавьте задание выше",
-                text_color=COLOR_TEXT_MUTED, font=FONT_LABEL,
+                text_color=t.COLOR_TEXT_MUTED, font=t.FONT_LABEL,
             ).pack(pady=30)
             return
 
         for iid, spec in self.queue_data.items():
             self._build_queue_row(iid, spec)
 
+    @staticmethod
+    def _ellipsize(text, max_len):
+        text = str(text)
+        return text if len(text) <= max_len else text[: max_len - 1] + "…"
+
     def _build_queue_row(self, iid, spec):
         is_active = (iid == self.active_iid)
         row = ctk.CTkFrame(
-            self.queue_scroll, corner_radius=10, fg_color=COLOR_SURFACE_2,
+            self.queue_scroll, corner_radius=10, fg_color=t.COLOR_SURFACE_2,
             border_width=2,
-            border_color=(COLOR_ACCENT if is_active else COLOR_BORDER_SOFT),
+            border_color=(t.COLOR_ACCENT if is_active else t.COLOR_BORDER_SOFT),
         )
         row.pack(fill="x", padx=4, pady=5)
         self.row_frames[iid] = row
 
+        # info пакуется ПОСЛЕ кнопок и бейджа (в самом низу метода):
+        # pack отдаёт место в порядке упаковки, поэтому длинные названия
+        # линии/агрегатов больше не могут вытеснить кнопки за край карточки.
         info = ctk.CTkFrame(row, fg_color="transparent")
-        info.pack(side="left", fill="both", expand=True, padx=14, pady=10)
 
-        title = ctk.CTkLabel(info, text=spec["product"], font=FONT_ROW_TITLE, text_color=COLOR_TEXT, anchor="w")
+        title = ctk.CTkLabel(info, text=self._ellipsize(spec["product"], 70),
+                             font=t.FONT_ROW_TITLE, text_color=t.COLOR_TEXT, anchor="w")
         title.pack(fill="x")
 
         agg_display = self._build_agg_display(spec["level"], spec["agg_names"])
         amount = spec.get("_amount", "?")
-        sub_text = f"Линия: {spec['line']}   \u2022   {agg_display}   \u2022   Кол-во: {spec['quantity']} \u2192 Итого: {amount} КМ"
-        sub = ctk.CTkLabel(info, text=sub_text, font=FONT_ROW_SUB, text_color=COLOR_TEXT_MUTED, anchor="w")
+        sub_text = (
+            f"Линия: {self._ellipsize(spec['line'], 40)}   \u2022   "
+            f"{self._ellipsize(agg_display, 70)}   \u2022   "
+            f"Кол-во: {spec['quantity']} \u2192 Итого: {amount} КМ"
+        )
+        sub = ctk.CTkLabel(info, text=sub_text, font=t.FONT_ROW_SUB, text_color=t.COLOR_TEXT_MUTED, anchor="w")
         sub.pack(fill="x", pady=(2, 0))
 
         marking_system = spec.get("marking_system", "CZ")
@@ -956,8 +926,8 @@ class KMTaskerApp(ctk.CTk):
 
         if len(optional_parts) > 1 or (len(optional_parts) == 1 and (spec.get("shift_number") or spec.get("stock_number") or spec.get("boiler_number"))):
             optional_text = "   •   ".join(optional_parts)
-            optional_label = ctk.CTkLabel(info, text=optional_text, font=FONT_ROW_SUB,
-                                         text_color=COLOR_TEXT_MUTED, anchor="w")
+            optional_label = ctk.CTkLabel(info, text=optional_text, font=t.FONT_ROW_SUB,
+                                         text_color=t.COLOR_TEXT_MUTED, anchor="w")
             optional_label.pack(fill="x", pady=(2, 0))
             for w in (row, info, title, sub, optional_label):
                 w.bind("<Button-1>", lambda e, i=iid: self._select_row(i))
@@ -967,14 +937,14 @@ class KMTaskerApp(ctk.CTk):
 
         km_text = KM_TYPE_PRINTED if spec["use_printed_dm"] else KM_TYPE_OWN
         if spec["use_printed_dm"]:
-            badge_fg, badge_text = COLOR_PINK_SOFT, COLOR_PINK
+            badge_fg, badge_text = t.COLOR_PINK_SOFT, t.COLOR_PINK
         else:
-            badge_fg, badge_text = COLOR_GREEN_SOFT, COLOR_GREEN
+            badge_fg, badge_text = t.COLOR_GREEN_SOFT, t.COLOR_GREEN
         badge = ctk.CTkLabel(
-            row, text=km_text, font=FONT_SMALL, corner_radius=8,
+            row, text=km_text, font=t.FONT_SMALL, corner_radius=8,
             fg_color=badge_fg, text_color=badge_text, width=130, height=26,
         )
-        badge.pack(side="left", padx=(0, 10))
+        badge.pack(side="right", padx=(0, 4))
 
         # Кнопки действий — с подписями, чтобы было однозначно понятно
         # назначение каждой (иконки-эмодзи сами по себе не всегда читаются).
@@ -982,26 +952,28 @@ class KMTaskerApp(ctk.CTk):
         actions.pack(side="right", padx=10)
         ctk.CTkButton(
             actions, text="\u270F\uFE0F Изменить", width=112, height=32,
-            fg_color=COLOR_SURFACE_3, hover_color=COLOR_ACCENT_SOFT, text_color=COLOR_TEXT,
+            fg_color=t.COLOR_SURFACE_3, hover_color=t.COLOR_ACCENT_SOFT, text_color=t.COLOR_TEXT,
             command=lambda i=iid: self.edit_task(i),
         ).pack(side="left", padx=3)
         ctk.CTkButton(
             actions, text="\U0001F4CB Копия", width=100, height=32,
-            fg_color=COLOR_SURFACE_3, hover_color=COLOR_ACCENT_SOFT, text_color=COLOR_TEXT,
+            fg_color=t.COLOR_SURFACE_3, hover_color=t.COLOR_ACCENT_SOFT, text_color=t.COLOR_TEXT,
             command=lambda i=iid: self.duplicate_task(i),
         ).pack(side="left", padx=3)
         ctk.CTkButton(
             actions, text="\U0001F5D1\uFE0F Удалить", width=110, height=32,
-            fg_color=COLOR_RED_SOFT, hover_color=COLOR_RED, text_color=COLOR_RED,
+            fg_color=t.COLOR_RED_SOFT, hover_color=t.COLOR_RED, text_color=t.COLOR_RED,
             command=lambda i=iid: self.remove_task(i),
         ).pack(side="left", padx=3)
+
+        info.pack(side="left", fill="both", expand=True, padx=14, pady=10)
 
     def _select_row(self, iid):
         self.active_iid = iid
         spec = self.queue_data.get(iid)
         for i, frame in self.row_frames.items():
             active = (i == iid)
-            frame.configure(border_color=(COLOR_ACCENT if active else COLOR_BORDER_SOFT))
+            frame.configure(border_color=(t.COLOR_ACCENT if active else t.COLOR_BORDER_SOFT))
         if spec:
             self.status_var.set(f"Выбрано: {spec['product'][:50]}")
 
@@ -1027,9 +999,9 @@ class KMTaskerApp(ctk.CTk):
 
     def clear_queue(self):
         if not self.queue_data:
-            messagebox.showinfo("Очистить очередь", "Очередь уже пуста")
+            show_info(self, "Очистить очередь", "Очередь уже пуста")
             return
-        if messagebox.askyesno("Очистить очередь", "Удалить все задания из очереди?"):
+        if ask_yesno(self, "Очистить очередь", "Удалить все задания из очереди?"):
             self.queue_data.clear()
             self.active_iid = None
             self._refresh_queue_view()
@@ -1057,7 +1029,7 @@ class KMTaskerApp(ctk.CTk):
 
         win = ctk.CTkToplevel(self)
         win.title("Редактирование задания")
-        self._setup_modal_dialog(win, 900, 620)
+        self._setup_modal_dialog(win, 900, 760)
 
         # Кнопки пакуем СНИЗУ и ПЕРВЫМИ — резервируем им место, чтобы они
         # не могли "уехать" за пределы окна независимо от высоты контента.
@@ -1069,18 +1041,18 @@ class KMTaskerApp(ctk.CTk):
 
         state = {"gtin": None, "agg_widgets": []}
 
-        ctk.CTkLabel(content, text="Продукт", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(
+        ctk.CTkLabel(content, text="Продукт", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(
             anchor="w", padx=24, pady=(18, 2))
         prod_field = CTkAutocompleteEntry(content, values=self.products, width=840,
                                            on_select=lambda v: refresh_levels(),
-                                           **_autocomplete_style())
+                                           **t.autocomplete_style())
         prod_field.pack(padx=24, fill="x")
         prod_field.set(spec["product"])
 
-        ctk.CTkLabel(content, text="Линия", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(
+        ctk.CTkLabel(content, text="Линия", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(
             anchor="w", padx=24, pady=(14, 2))
         line_field = CTkAutocompleteEntry(content, values=self.lines, width=840, on_select=lambda v: None,
-                                           **_autocomplete_style())
+                                           **t.autocomplete_style())
         line_field.pack(padx=24, fill="x")
         line_field.set(spec["line"])
 
@@ -1089,27 +1061,27 @@ class KMTaskerApp(ctk.CTk):
 
         level_box = ctk.CTkFrame(row2, fg_color="transparent")
         level_box.pack(side="left", padx=(0, 24))
-        ctk.CTkLabel(level_box, text="Уровень агрегации", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(anchor="w")
+        ctk.CTkLabel(level_box, text="Уровень агрегации", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
         level_var = ctk.StringVar(value=NO_AGGREGATION)
         level_menu = ctk.CTkOptionMenu(level_box, values=[NO_AGGREGATION], variable=level_var,
                                         command=lambda v: on_level_changed(), width=170,
-                                        fg_color=COLOR_SURFACE_2, button_color=COLOR_ACCENT,
-                                        button_hover_color=COLOR_ACCENT_HOVER, text_color=COLOR_TEXT,
-                                        dropdown_fg_color=COLOR_SURFACE, dropdown_hover_color=COLOR_SURFACE_2,
-                                        dropdown_text_color=COLOR_TEXT)
+                                        fg_color=t.COLOR_SURFACE_2, button_color=t.COLOR_ACCENT,
+                                        button_hover_color=t.COLOR_ACCENT_HOVER, text_color=t.COLOR_TEXT,
+                                        dropdown_fg_color=t.COLOR_SURFACE, dropdown_hover_color=t.COLOR_SURFACE_2,
+                                        dropdown_text_color=t.COLOR_TEXT)
         level_menu.pack(anchor="w", pady=(4, 0))
 
         qty_box = ctk.CTkFrame(row2, fg_color="transparent")
         qty_box.pack(side="left", padx=(0, 24))
-        ctk.CTkLabel(qty_box, text="Количество", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(anchor="w")
+        ctk.CTkLabel(qty_box, text="Количество", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
         qty_var = ctk.StringVar(value=str(spec["quantity"]))
         ctk.CTkEntry(qty_box, textvariable=qty_var, width=90, justify="center",
-                     fg_color=COLOR_SURFACE_2, border_color=COLOR_BORDER, text_color=COLOR_TEXT).pack(
+                     fg_color=t.COLOR_SURFACE_2, border_color=t.COLOR_BORDER, text_color=t.COLOR_TEXT).pack(
             anchor="w", pady=(4, 0))
 
         km_box = ctk.CTkFrame(row2, fg_color="transparent")
         km_box.pack(side="left")
-        ctk.CTkLabel(km_box, text="Тип КМ", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(anchor="w")
+        ctk.CTkLabel(km_box, text="Тип КМ", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
         km_var = ctk.BooleanVar(value=spec["use_printed_dm"])
         km_label_var = ctk.StringVar(value=KM_TYPE_PRINTED if spec["use_printed_dm"] else KM_TYPE_OWN)
         km_row = ctk.CTkFrame(km_box, fg_color="transparent")
@@ -1119,9 +1091,49 @@ class KMTaskerApp(ctk.CTk):
             km_label_var.set(KM_TYPE_PRINTED if km_var.get() else KM_TYPE_OWN)
 
         ctk.CTkSwitch(km_row, text="", variable=km_var, command=on_km_toggle, width=40,
-                      fg_color=COLOR_SURFACE_3, progress_color=COLOR_ACCENT, button_color=COLOR_TEXT).pack(side="left")
-        ctk.CTkLabel(km_row, textvariable=km_label_var, font=FONT_LABEL, text_color=COLOR_TEXT).pack(
+                      fg_color=t.COLOR_SURFACE_3, progress_color=t.COLOR_ACCENT, button_color=t.COLOR_TEXT).pack(side="left")
+        ctk.CTkLabel(km_row, textvariable=km_label_var, font=t.FONT_LABEL, text_color=t.COLOR_TEXT).pack(
             side="left", padx=(8, 0))
+
+        # Тип маркировки + Смена/Партия/Варка — те же поля, что в форме
+        # создания; без них редактирование молча теряло эти значения.
+        row3 = ctk.CTkFrame(content, fg_color="transparent")
+        row3.pack(fill="x", padx=24, pady=(14, 4))
+
+        marking_box = ctk.CTkFrame(row3, fg_color="transparent")
+        marking_box.pack(side="left", padx=(0, 24))
+        ctk.CTkLabel(marking_box, text="Тип маркировки", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
+        marking_var = ctk.StringVar(
+            value=MARKING_EZ if spec.get("marking_system") == "EZ" else MARKING_CZ)
+        ctk.CTkOptionMenu(marking_box, values=[MARKING_CZ, MARKING_EZ], variable=marking_var,
+                          width=200, fg_color=t.COLOR_SURFACE_2, button_color=t.COLOR_ACCENT,
+                          button_hover_color=t.COLOR_ACCENT_HOVER, text_color=t.COLOR_TEXT,
+                          dropdown_fg_color=t.COLOR_SURFACE, dropdown_hover_color=t.COLOR_SURFACE_2,
+                          dropdown_text_color=t.COLOR_TEXT).pack(anchor="w", pady=(4, 0))
+
+        shift_box = ctk.CTkFrame(row3, fg_color="transparent")
+        shift_box.pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(shift_box, text="Смена", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
+        shift_var = ctk.StringVar(value=spec.get("shift_number") or "")
+        ctk.CTkEntry(shift_box, textvariable=shift_var, width=80, placeholder_text="№",
+                     fg_color=t.COLOR_SURFACE_2, border_color=t.COLOR_BORDER, text_color=t.COLOR_TEXT).pack(
+            anchor="w", pady=(4, 0))
+
+        stock_box = ctk.CTkFrame(row3, fg_color="transparent")
+        stock_box.pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(stock_box, text="Партия", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
+        stock_var = ctk.StringVar(value=spec.get("stock_number") or "")
+        ctk.CTkEntry(stock_box, textvariable=stock_var, width=80, placeholder_text="№",
+                     fg_color=t.COLOR_SURFACE_2, border_color=t.COLOR_BORDER, text_color=t.COLOR_TEXT).pack(
+            anchor="w", pady=(4, 0))
+
+        boiler_box = ctk.CTkFrame(row3, fg_color="transparent")
+        boiler_box.pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(boiler_box, text="Варка", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
+        boiler_var = ctk.StringVar(value=spec.get("boiler_number") or "")
+        ctk.CTkEntry(boiler_box, textvariable=boiler_var, width=80, placeholder_text="№",
+                     fg_color=t.COLOR_SURFACE_2, border_color=t.COLOR_BORDER, text_color=t.COLOR_TEXT).pack(
+            anchor="w", pady=(4, 0))
 
         agg_frame = ctk.CTkFrame(content, fg_color="transparent")
         agg_frame.pack(fill="x", padx=24, pady=(14, 4))
@@ -1136,21 +1148,21 @@ class KMTaskerApp(ctk.CTk):
             for lv in range(0, level + 1):
                 box = ctk.CTkFrame(agg_frame, fg_color="transparent")
                 box.pack(side="left", padx=(0, 18))
-                ctk.CTkLabel(box, text=f"Агрегат {lv} ур.", font=FONT_LABEL, text_color=COLOR_TEXT_MUTED).pack(anchor="w")
+                ctk.CTkLabel(box, text=f"Агрегат {lv} ур.", font=t.FONT_LABEL, text_color=t.COLOR_TEXT_MUTED).pack(anchor="w")
                 names = []
                 if state["gtin"]:
                     try:
                         names = db.fetch_aggregate_names(state["gtin"], lv)
                     except Exception as e:
-                        messagebox.showerror("Ошибка БД", str(e), parent=win)
+                        show_error(win, "Ошибка БД", str(e))
                 preset = preset_names.get(lv)
                 default_val = preset if (preset and preset in names) else (names[0] if names else "")
                 var = ctk.StringVar(value=default_val)
                 menu = ctk.CTkOptionMenu(box, values=(names if names else ["\u2014"]), variable=var, width=180,
-                                          fg_color=COLOR_SURFACE_2, button_color=COLOR_ACCENT,
-                                          button_hover_color=COLOR_ACCENT_HOVER, text_color=COLOR_TEXT,
-                                          dropdown_fg_color=COLOR_SURFACE, dropdown_hover_color=COLOR_SURFACE_2,
-                                          dropdown_text_color=COLOR_TEXT)
+                                          fg_color=t.COLOR_SURFACE_2, button_color=t.COLOR_ACCENT,
+                                          button_hover_color=t.COLOR_ACCENT_HOVER, text_color=t.COLOR_TEXT,
+                                          dropdown_fg_color=t.COLOR_SURFACE, dropdown_hover_color=t.COLOR_SURFACE_2,
+                                          dropdown_text_color=t.COLOR_TEXT)
                 menu.pack(anchor="w", pady=(4, 0))
                 state["agg_widgets"].append((lv, var))
 
@@ -1164,7 +1176,7 @@ class KMTaskerApp(ctk.CTk):
                     if state["gtin"]:
                         levels = db.fetch_aggregation_levels(state["gtin"])
                 except Exception as e:
-                    messagebox.showerror("Ошибка БД", str(e), parent=win)
+                    show_error(win, "Ошибка БД", str(e))
             values = [NO_AGGREGATION] + [f"{lv} уровень" for lv in levels]
             level_menu.configure(values=values)
             if preset_level is not None and f"{preset_level} уровень" in values:
@@ -1185,22 +1197,22 @@ class KMTaskerApp(ctk.CTk):
             product_typed = prod_field.get().strip()
             line_typed = line_field.get().strip()
             if not product_typed or not line_typed:
-                messagebox.showerror("Ошибка", "Продукт и линия обязательны.", parent=win)
+                show_error(win, "Ошибка", "Продукт и линия обязательны.")
                 return
             product = self._resolve_existing(product_typed, self.products)
             if product is None:
-                messagebox.showerror("Ошибка", f"Продукт «{product_typed}» не найден в справочнике.", parent=win)
+                show_error(win, "Ошибка", f"Продукт «{product_typed}» не найден в справочнике.")
                 return
             line = self._resolve_existing(line_typed, self.lines)
             if line is None:
-                messagebox.showerror("Ошибка", f"Линия «{line_typed}» не найдена в справочнике.", parent=win)
+                show_error(win, "Ошибка", f"Линия «{line_typed}» не найдена в справочнике.")
                 return
             try:
                 qty = int(qty_var.get())
                 if qty < 1:
                     raise ValueError
             except ValueError:
-                messagebox.showerror("Ошибка", "Количество должно быть целым положительным числом.", parent=win)
+                show_error(win, "Ошибка", "Количество должно быть целым положительным числом.")
                 return
 
             val = level_var.get()
@@ -1210,10 +1222,13 @@ class KMTaskerApp(ctk.CTk):
                 for lv, var in state["agg_widgets"]:
                     name = var.get().strip()
                     if not name:
-                        messagebox.showerror("Ошибка", f"Выберите агрегат уровня {lv}", parent=win)
+                        show_error(win, "Ошибка", f"Выберите агрегат уровня {lv}")
                         return
                     agg_names[lv] = name
 
+            shift_number = shift_var.get().strip()
+            stock_number = stock_var.get().strip()
+            boiler_number = boiler_var.get().strip()
             new_spec = {
                 "product": product,
                 "line": line,
@@ -1221,6 +1236,10 @@ class KMTaskerApp(ctk.CTk):
                 "agg_names": agg_names,
                 "quantity": qty,
                 "use_printed_dm": bool(km_var.get()),
+                "marking_system": "CZ" if marking_var.get() == MARKING_CZ else "EZ",
+                "shift_number": shift_number if shift_number else None,
+                "stock_number": stock_number if stock_number else None,
+                "boiler_number": boiler_number if boiler_number else None,
             }
             new_spec["_amount"] = self._compute_amount_for_spec(new_spec)
             self.queue_data[iid] = new_spec
@@ -1229,10 +1248,10 @@ class KMTaskerApp(ctk.CTk):
             win.destroy()
 
         ctk.CTkButton(btns, text="\U0001F4BE Сохранить", command=do_save, width=150, height=38,
-                      fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER, text_color=COLOR_ACCENT_TEXT_ON).pack(
+                      fg_color=t.COLOR_ACCENT, hover_color=t.COLOR_ACCENT_HOVER, text_color=t.COLOR_ACCENT_TEXT_ON).pack(
             side="left", padx=8)
         ctk.CTkButton(btns, text="Отмена", command=win.destroy, width=120, height=38,
-                      fg_color=COLOR_SURFACE_2, hover_color=COLOR_SURFACE_3, text_color=COLOR_TEXT).pack(
+                      fg_color=t.COLOR_SURFACE_2, hover_color=t.COLOR_SURFACE_3, text_color=t.COLOR_TEXT).pack(
             side="left", padx=8)
 
     # ======================================================================
@@ -1305,11 +1324,12 @@ class KMTaskerApp(ctk.CTk):
     # ======================================================================
     def export_queue(self):
         if not self.queue_data:
-            messagebox.showinfo("Экспорт", "Очередь пуста, нечего экспортировать.")
+            show_info(self, "Экспорт", "Очередь пуста, нечего экспортировать.")
             return
         filepath = filedialog.asksaveasfilename(
             title="Экспортировать очередь как...",
             defaultextension=".json",
+            initialdir=str(ensure_queues_dir()),
             filetypes=[("JSON файлы", "*.json"), ("Все файлы", "*.*")]
         )
         if not filepath:
@@ -1319,13 +1339,14 @@ class KMTaskerApp(ctk.CTk):
             with open(filepath, "w", encoding="utf-8") as f:
                 json.dump(items, f, ensure_ascii=False, indent=2)
             self.status_var.set(f"Очередь экспортирована в {os.path.basename(filepath)}")
-            messagebox.showinfo("Экспорт", f"Очередь сохранена в:\n{filepath}")
+            show_info(self, "Экспорт", f"Очередь сохранена в:\n{filepath}")
         except Exception as e:
-            messagebox.showerror("Ошибка экспорта", str(e))
+            show_error(self, "Ошибка экспорта", str(e))
 
     def import_queue(self):
         filepath = filedialog.askopenfilename(
             title="Импортировать очередь из...",
+            initialdir=str(ensure_queues_dir()),
             filetypes=[("JSON файлы", "*.json"), ("Все файлы", "*.*")]
         )
         if not filepath:
@@ -1334,15 +1355,15 @@ class KMTaskerApp(ctk.CTk):
             with open(filepath, "r", encoding="utf-8") as f:
                 items = json.load(f)
         except Exception as e:
-            messagebox.showerror("Ошибка импорта", f"Не удалось прочитать файл:\n{e}")
+            show_error(self, "Ошибка импорта", f"Не удалось прочитать файл:\n{e}")
             return
 
         if not isinstance(items, list):
-            messagebox.showerror("Ошибка", "Файл должен содержать список заданий.")
+            show_error(self, "Ошибка", "Файл должен содержать список заданий.")
             return
 
         if self.queue_data:
-            replace = messagebox.askyesno(
+            replace = ask_yesno(self,
                 "Импорт очереди",
                 "Заменить текущую очередь заданиями из файла?\n\n"
                 "«Да» — текущая очередь будет очищена и заменена.\n"
@@ -1355,7 +1376,7 @@ class KMTaskerApp(ctk.CTk):
 
         action = "заменена" if replace else "дополнена"
         self.status_var.set(f"Очередь {action} из {os.path.basename(filepath)}")
-        messagebox.showinfo("Импорт", f"Задания из файла {os.path.basename(filepath)} успешно загружены.")
+        show_info(self, "Импорт", f"Задания из файла {os.path.basename(filepath)} успешно загружены.")
 
     # ======================================================================
     # Запуск заданий
@@ -1391,7 +1412,7 @@ class KMTaskerApp(ctk.CTk):
 
     def start_queue(self):
         if not self.queue_data:
-            messagebox.showerror("Ошибка", "Очередь пуста")
+            show_error(self, "Ошибка", "Очередь пуста")
             return
 
         self.task_list = list(self.queue_data.values())
@@ -1427,13 +1448,13 @@ class KMTaskerApp(ctk.CTk):
         self.status_var.set("Все задания выполнены успешно!")
         self.task_status.configure(text="")
         self.set_buttons_state("normal")
-        messagebox.showinfo("Готово", "Задания созданы в базе данных")
+        show_info(self, "Готово", "Задания созданы в базе данных")
 
     def on_error(self, error_msg):
         self.status_var.set("Ошибка")
         self.task_status.configure(text="")
         self.set_buttons_state("normal")
-        messagebox.showerror("Ошибка", f"Не удалось выполнить:\n{error_msg}")
+        show_error(self, "Ошибка", f"Не удалось выполнить:\n{error_msg}")
 
     def set_buttons_state(self, state):
         self.run_single_btn.configure(state=state)
@@ -1452,16 +1473,16 @@ class KMTaskerApp(ctk.CTk):
             subprocess.run(["xdg-open", log_dir])
 
     def clear_log(self):
-        if messagebox.askyesno("Очистка лога", "Удалить содержимое файла лога?"):
+        if ask_yesno(self, "Очистка лога", "Удалить содержимое файла лога?"):
             try:
                 open(LOG_FILE, "w").close()
                 self.status_var.set("Лог очищен")
             except Exception as e:
-                messagebox.showerror("Ошибка", f"Не удалось очистить лог: {e}")
+                show_error(self, "Ошибка", f"Не удалось очистить лог: {e}")
 
     def on_close(self):
         if self.queue_data:
-            if messagebox.askyesno("Выход", "В очереди есть задания. Сохранить перед выходом?"):
+            if ask_yesno(self, "Выход", "В очереди есть задания. Сохранить перед выходом?"):
                 self.save_queue()
         self.destroy()
 
@@ -1472,7 +1493,7 @@ class KMTaskerApp(ctk.CTk):
         """Запускает новый экземпляр KMTasker и завершает текущий.
         Подстраховка на случай, если поле автодополнения "залипло" —
         например, из-за системного переключения раскладки клавиатуры."""
-        if not messagebox.askyesno(
+        if not ask_yesno(self,
             "Перезапуск приложения",
             "Перезапустить KMTasker?\n\n"
             "Текущая очередь заданий будет автоматически сохранена и "
@@ -1484,7 +1505,7 @@ class KMTaskerApp(ctk.CTk):
             try:
                 self.save_queue()
             except Exception as e:
-                if not messagebox.askyesno(
+                if not ask_yesno(self,
                     "Ошибка сохранения очереди",
                     f"Не удалось сохранить очередь:\n{e}\n\nВсё равно перезапустить?"
                 ):
@@ -1496,7 +1517,7 @@ class KMTaskerApp(ctk.CTk):
             args = [python] + (sys.argv[1:] if getattr(sys, "frozen", False) else sys.argv)
             subprocess.Popen(args)
         except Exception as e:
-            messagebox.showerror("Ошибка перезапуска", f"Не удалось запустить новый процесс:\n{e}")
+            show_error(self, "Ошибка перезапуска", f"Не удалось запустить новый процесс:\n{e}")
             return
 
 
