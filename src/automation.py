@@ -17,6 +17,7 @@ DMC при создании через API — при прямой вставк�
 проблем нет.
 """
 
+import calendar
 import json
 import time
 import random
@@ -113,6 +114,44 @@ def generate_unit_id(gtin: str) -> str:
     random_part = "".join(random.choices(string.ascii_uppercase + string.digits, k=8))
     gtin_digits = gtin[-14:] if len(gtin) >= 14 else gtin.zfill(14)
     return f"010{gtin_digits}{date_part}{random_part}"
+
+
+def _add_months(base: date, months: int) -> date:
+    """Прибавляет месяцы к дате, с приведением дня к последнему дню
+    результирующего месяца, если исходный день туда не помещается
+    (например, 31 января + 1 месяц -> 28/29 февраля)."""
+    month_index = base.month - 1 + months
+    year = base.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(base.day, calendar.monthrange(year, month)[1])
+    return base.replace(year=year, month=month, day=day)
+
+
+def _add_years(base: date, years: int) -> date:
+    """Прибавляет годы; 29 февраля в невисокосный год сдвигается на 28-е."""
+    try:
+        return base.replace(year=base.year + years)
+    except ValueError:
+        return base.replace(year=base.year + years, day=28)
+
+
+def compute_expiration_date(mandate: date, lifetime, lifetime_unit) -> date | None:
+    """Срок годности = mandate (дата производства) + lifetime единиц
+    lifetime_unit ('DAYS' / 'MONTHS' / 'YEARS' — libs/dmcObjects/products.py
+    LifetimeUnit в DMC). Возвращает None, если срок годности не задан у
+    продукта (lifetime пуст/0) или единица измерения не распознана —
+    тогда expiration_date в задание просто не отправляется."""
+    if not lifetime:
+        return None
+    unit = (lifetime_unit or "").strip().upper()
+    if unit == "DAYS":
+        from datetime import timedelta
+        return mandate + timedelta(days=lifetime)
+    if unit == "MONTHS":
+        return _add_months(mandate, lifetime)
+    if unit == "YEARS":
+        return _add_years(mandate, lifetime)
+    return None
 
 
 def calculate_structure(gtin, level, agg_names, quantity, conn=None):
@@ -224,7 +263,20 @@ class TaskExecutor:
         amount, dims = calculate_structure(gtin, level, agg_names, quantity)
         log(f"Рассчитано: amount={amount}, aggr_id={dims}")
 
-        today = date.today().isoformat()
+        today_date = date.today()
+        today = today_date.isoformat()
+
+        lifetime, lifetime_unit = db.fetch_product_lifetime(gtin)
+        expiration_date = compute_expiration_date(today_date, lifetime, lifetime_unit)
+        if expiration_date:
+            log(
+                f"Срок годности: lifetime={lifetime} {lifetime_unit} от "
+                f"{today} -> expiration_date={expiration_date.isoformat()}"
+            )
+        else:
+            log(f"Срок годности у продукта не задан (lifetime={lifetime}, "
+                f"lifetime_unit={lifetime_unit}) — expiration_date не отправляется")
+
         task_payload = {
             "product": gtin,
             "mandate": today,
@@ -234,6 +286,8 @@ class TaskExecutor:
             "use_printed_dm": use_printed_dm,
             "marking_system": marking_system or "CZ",
         }
+        if expiration_date:
+            task_payload["expiration_date"] = expiration_date.isoformat()
         if shift_number:
             task_payload["shift_number"] = shift_number
         if stock_number:

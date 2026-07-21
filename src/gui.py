@@ -182,7 +182,12 @@ class KMTaskerApp(ctk.CTk):
         ctk.CTkFrame(sidebar, height=1, fg_color=t.COLOR_BORDER).pack(fill="x", padx=16, pady=16)
         side_btn("⚙️  Настройки БД", self.open_db_settings).pack(fill="x", padx=12, pady=3)
         side_btn("📁  Открыть папку логов", self.open_logs).pack(fill="x", padx=12, pady=3)
-        side_btn("🗑️  Очистить лог", self.clear_log).pack(fill="x", padx=12, pady=3)
+        # 🚮 вместо 🗑️ — та же корзина, но без модификатора стиля (U+FE0F),
+        # который у этого конкретного эмодзи сбивал расчёт ширины текста
+        # в Tk и сдвигал подпись вправо (заметно на широкой кнопке
+        # сайдбара с anchor="w"; на узких центрированных кнопках очереди
+        # тот же сдвиг маскировался).
+        side_btn("🚮  Очистить лог", self.clear_log).pack(fill="x", padx=12, pady=3)
 
         ctk.CTkFrame(sidebar, height=1, fg_color=t.COLOR_BORDER).pack(fill="x", padx=16, pady=16)
         side_btn("🔁  Перезапустить приложение", self.restart_application).pack(fill="x", padx=12, pady=3)
@@ -386,7 +391,7 @@ class KMTaskerApp(ctk.CTk):
         bar.grid(row=2, column=0, sticky="we")
 
         btn_row = ctk.CTkFrame(bar, fg_color="transparent")
-        btn_row.pack(fill="x", padx=16, pady=(14, 6))
+        btn_row.pack(fill="x", padx=16, pady=12)
 
         self.run_single_btn = ctk.CTkButton(
             btn_row, text="\u25B6\uFE0F  Запустить выбранное", command=self.start_single_task,
@@ -402,17 +407,16 @@ class KMTaskerApp(ctk.CTk):
         )
         self.run_queue_btn.pack(side="left")
 
+        # Индикатор прогресса и статусные строки скрыты, чтобы отдать место
+        # очереди заданий: виджеты создаются, но НЕ пакуются — существующие
+        # вызовы .set()/.configure() по всему коду остаются рабочими.
         self.progress = ctk.CTkProgressBar(bar, height=10, fg_color=t.COLOR_SURFACE_2,
                                             progress_color=t.COLOR_ACCENT)
         self.progress.set(0)
-        self.progress.pack(fill="x", padx=16, pady=(4, 4))
 
         self.task_status = ctk.CTkLabel(bar, text="", font=t.FONT_SMALL, text_color=t.COLOR_TEXT_MUTED)
-        self.task_status.pack(padx=16, anchor="w")
 
         self.status_var = ctk.StringVar(value="Готов к работе")
-        ctk.CTkLabel(bar, textvariable=self.status_var, font=t.FONT_SMALL, text_color=t.COLOR_TEXT_MUTED).pack(
-            padx=16, pady=(0, 12), anchor="w")
 
    
     def _load_reference_data(self, show_errors=False):
@@ -924,16 +928,14 @@ class KMTaskerApp(ctk.CTk):
         if spec.get("boiler_number"):
             optional_parts.append(f"Варка: {spec['boiler_number']}")
 
-        if len(optional_parts) > 1 or (len(optional_parts) == 1 and (spec.get("shift_number") or spec.get("stock_number") or spec.get("boiler_number"))):
-            optional_text = "   •   ".join(optional_parts)
-            optional_label = ctk.CTkLabel(info, text=optional_text, font=t.FONT_ROW_SUB,
-                                         text_color=t.COLOR_TEXT_MUTED, anchor="w")
-            optional_label.pack(fill="x", pady=(2, 0))
-            for w in (row, info, title, sub, optional_label):
-                w.bind("<Button-1>", lambda e, i=iid: self._select_row(i))
-        else:
-            for w in (row, info, title, sub):
-                w.bind("<Button-1>", lambda e, i=iid: self._select_row(i))
+        # Тип маркировки показываем ВСЕГДА (раньше строка появлялась только
+        # при заполненных смене/партии/варке — маркировку не было видно).
+        optional_text = "   •   ".join(optional_parts)
+        optional_label = ctk.CTkLabel(info, text=optional_text, font=t.FONT_ROW_SUB,
+                                     text_color=t.COLOR_TEXT_MUTED, anchor="w")
+        optional_label.pack(fill="x", pady=(2, 0))
+        for w in (row, info, title, sub, optional_label):
+            w.bind("<Button-1>", lambda e, i=iid: self._select_row(i))
 
         km_text = KM_TYPE_PRINTED if spec["use_printed_dm"] else KM_TYPE_OWN
         if spec["use_printed_dm"]:

@@ -140,6 +140,16 @@ def fetch_gtin(product_name, conn=None):
     return row[0] if row else None
 
 
+def fetch_product_lifetime(gtin, conn=None):
+    """(lifetime, lifetime_unit) продукта по gtin, либо (None, None),
+    если продукт не найден. lifetime_unit — 'DAYS' / 'MONTHS' / 'YEARS'."""
+    row = _run(
+        "SELECT lifetime, lifetime_unit FROM products WHERE gtin = %s",
+        (gtin,), "one", conn,
+    )
+    return (row[0], row[1]) if row else (None, None)
+
+
 def fetch_line_id(line_name, conn=None):
     """ID линии по её названию."""
     row = _run('SELECT lineid FROM "lines" WHERE linename = %s', (line_name,), "one", conn)
