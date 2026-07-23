@@ -163,7 +163,6 @@ tempCodeRunnerFile.py
 # Project-specific files
 db_config.json
 api_config.json
-ui_config.json
 queue.json
 logs/
 report/
